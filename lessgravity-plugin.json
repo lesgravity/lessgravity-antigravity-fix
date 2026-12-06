@@ -1,0 +1,93 @@
+{
+  "name": "lessgravity-antigravity-fix",
+  "version": "1.0.0",
+  "description": "Minimal VSIX loader, JS re-export wrapper, and auto-updating version manager for official Google Antigravity extension.",
+  "runtime": "cross-platform",
+  "allowedScopes": ["global", "user"],
+  "capabilities": ["service", "provider", "routes", "ui"],
+  "permissions": [
+    "providers:intercept",
+    "network:outbound",
+    "storage:kv",
+    "routes:register"
+  ],
+  "engine": {
+    "entry": "server/index.mjs",
+    "service": {
+      "autoStart": true,
+      "restartOnCrash": true,
+      "maxRestarts": 5
+    },
+    "providerMiddleware": {
+      "providers": ["antigravity"],
+      "hooks": ["beforeRequest", "afterResponse"]
+    },
+    "routes": [
+      {
+        "method": "GET",
+        "path": "/status",
+        "auth": "user",
+        "description": "Active Antigravity VSIX version, cached working versions, and hub health"
+      },
+      {
+        "method": "ALL",
+        "path": "/hub/*",
+        "auth": "user",
+        "description": "Direct passthrough proxy to unmodified original Antigravity hub (agy --hub)"
+      }
+    ]
+  },
+  "ui": {
+    "actions": [
+      {
+        "id": "check_update",
+        "label": "Проверить обновление VSIX",
+        "target": "server"
+      },
+      {
+        "id": "rollback",
+        "label": "Откатиться на предыдущую рабочую версию",
+        "target": "server"
+      }
+    ]
+  },
+  "settingsSchema": [
+    {
+      "key": "pinnedVersion",
+      "label": "Зафиксированная версия VSIX (пусто = авто)",
+      "type": "string",
+      "default": "",
+      "placeholder": "например, 1.14.0",
+      "scope": "install"
+    },
+    {
+      "key": "checkIntervalHours",
+      "label": "Интервал проверки обновлений (часы)",
+      "type": "number",
+      "default": 6,
+      "min": 1,
+      "max": 168,
+      "scope": "install"
+    },
+    {
+      "key": "maxCachedWorking",
+      "label": "Сколько рабочих версий хранить для оффлайн-отката",
+      "type": "number",
+      "default": 5,
+      "min": 1,
+      "max": 20,
+      "scope": "install"
+    },
+    {
+      "key": "channel",
+      "label": "Канал релизов Antigravity",
+      "type": "select",
+      "default": "production",
+      "options": [
+        { "value": "production", "label": "production" },
+        { "value": "dogfood", "label": "dogfood" }
+      ],
+      "scope": "install"
+    }
+  ]
+}
