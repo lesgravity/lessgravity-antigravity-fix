@@ -1,0 +1,427 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { join, resolve } from "node:path"
+import { forwardToOriginalHub } from "./boundary.mjs"
+import { AntigravityVersionManager } from "./version-manager.mjs"
+
+const RPC_GET_AUTH_STATUS = "/exa.language_server_pb.LanguageServerService/GetAuthStatus"
+const RPC_GET_USER_STATUS = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
+const RPC_LOGIN = "/exa.language_server_pb.LanguageServerService/Login"
+const RPC_GET_LOGIN_SESSION = "/exa.language_server_pb.LanguageServerService/GetLoginSession"
+const RPC_SWITCH_TO_AUTH_CODE = "/exa.language_server_pb.LanguageServerService/SwitchLoginToAuthCode"
+const RPC_SUBMIT_AUTH_CODE = "/exa.language_server_pb.LanguageServerService/SubmitLoginAuthCode"
+const RPC_CANCEL_LOGIN = "/exa.language_server_pb.LanguageServerService/CancelLogin"
+const RPC_AUTH_LOGOUT = "/exa.language_server_pb.LanguageServerService/AuthLogout"
+
+function sanitizeAccountId(raw) {
+  const clean = String(raw || "default")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "_")
+    .slice(0, 48)
+  return clean || "default"
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms))
+}
+
+/**
+ * Manages Antigravity authentication and account switching strictly INSIDE the plugin
+ * using the unmodified official `agy --hub` RPCs (zero auth tokens stored in Lessgravity!).
+ *
+ * Supports two config-selectable architectures:
+ *  - Mode A (`"single_hub"`, default — matches real VS Code):
+ *    ONE `agy --hub` process (`--app_data_dir=antigravity`); switching accounts performs
+ *    official `AuthLogout` followed by `Login` (exact same flow as Sign Out -> Sign In in VS Code).
+ *  - Mode B (`"per_account_hub"`):
+ *    Dedicated isolated `agy --hub` process and `--app_data_dir=antigravity-<accountId>`
+ *    per account, keeping local session state completely separate with instant switching.
+ */
+export class AntigravityAccountManager {
+  constructor(options = {}) {
+    if (!options.dataDir) {
+      throw new Error("AntigravityAccountManager requires dataDir")
+    }
+    this.dataDir = resolve(options.dataDir)
+    this.sharedVsixStoreDir = join(this.dataDir, "vsix-store")
+    this.accountsStatePath = join(this.dataDir, "accounts-state.json")
+    this.accountMode = options.accountMode === "per_account_hub" ? "per_account_hub" : "single_hub"
+    this.managerOptions = {
+      extensionId: options.extensionId,
+      appSignature: options.appSignature || "lessgravity",
+      pinnedVersion: options.pinnedVersion || "",
+      checkIntervalHours: options.checkIntervalHours || 6,
+      maxCachedWorking: options.maxCachedWorking || 5,
+      fetchImpl: options.fetchImpl,
+      vscodeApi: options.vscodeApi,
+      verifyHub: options.verifyHub,
+      verifyCompatibility: options.verifyCompatibility,
+      seedDir: options.seedDir,
+      baseConfig: { ...(options.config || {}) },
+      log: options.log || (() => {}),
+      onNotify: options.onNotify || (() => {}),
+    }
+
+    mkdirSync(this.dataDir, { recursive: true })
+    const persisted = this._readAccountsState()
+    this.activeAccountId = sanitizeAccountId(options.defaultAccountId || persisted.activeAccountId || "default")
+    this.knownAccounts = new Set(persisted.accounts.length > 0 ? persisted.accounts : [this.activeAccountId])
+    this.managers = new Map() // accountKey -> AntigravityVersionManager
+    this.pendingLoginPromises = new Map()
+  }
+
+  _readAccountsState() {
+    if (!existsSync(this.accountsStatePath)) {
+      return { activeAccountId: "default", accounts: ["default"] }
+    }
+    try {
+      const parsed = JSON.parse(readFileSync(this.accountsStatePath, "utf8"))
+      return {
+        activeAccountId: typeof parsed?.activeAccountId === "string" ? sanitizeAccountId(parsed.activeAccountId) : "default",
+        accounts: Array.isArray(parsed?.accounts)
+          ? parsed.accounts.map(sanitizeAccountId).filter(Boolean)
+          : ["default"],
+      }
+    } catch {
+      return { activeAccountId: "default", accounts: ["default"] }
+    }
+  }
+
+  _writeAccountsState() {
+    writeFileSync(
+      this.accountsStatePath,
+      JSON.stringify(
+        {
+          accountMode: this.accountMode,
+          activeAccountId: this.activeAccountId,
+          accounts: Array.from(this.knownAccounts),
+          updatedAt: new Date().toISOString(),
+        },
+        null,
+        2
+      ),
+      "utf8"
+    )
+  }
+
+  _resolvePoolKey(requestedAccountId) {
+    if (this.accountMode === "single_hub") {
+      return "default"
+    }
+    return sanitizeAccountId(requestedAccountId || this.activeAccountId)
+  }
+
+  _getOrCreateManager(poolKey) {
+    const existing = this.managers.get(poolKey)
+    if (existing) return existing
+
+    const isIsolated = this.accountMode === "per_account_hub" && poolKey !== "default"
+    const accountDataDir = isIsolated ? join(this.dataDir, "accounts", poolKey) : this.dataDir
+    mkdirSync(accountDataDir, { recursive: true })
+
+    // In Mode B, pass isolated `--app_data_dir=antigravity-<accountId>` via official `antigravity.serverArgs`
+    // (which extension.js appends to `agy --hub` command line) AND isolate runtime storageDir per account.
+    // TODO(verify): verify on live multi-account Linux/macOS run whether `agy` stores OAuth refresh
+    // credentials strictly inside `$HOME/.gemini/<app_data_dir>/` or also under `$HOME/.gemini/config/`.
+    const existingArgs = Array.isArray(this.managerOptions.baseConfig["antigravity.serverArgs"])
+      ? [...this.managerOptions.baseConfig["antigravity.serverArgs"]]
+      : []
+    const serverArgs = isIsolated
+      ? [...existingArgs.filter((a) => !String(a).startsWith("--app_data_dir=")), `--app_data_dir=antigravity-${poolKey}`]
+      : existingArgs
+
+    const mgr = new AntigravityVersionManager({
+      storeDir: isIsolated ? join(accountDataDir, "vsix-store") : this.sharedVsixStoreDir,
+      extensionId: this.managerOptions.extensionId,
+      appSignature: this.managerOptions.appSignature,
+      pinnedVersion: this.managerOptions.pinnedVersion,
+      checkIntervalHours: this.managerOptions.checkIntervalHours,
+      maxCachedWorking: this.managerOptions.maxCachedWorking,
+      fetchImpl: this.managerOptions.fetchImpl,
+      vscodeApi: this.managerOptions.vscodeApi,
+      verifyHub: this.managerOptions.verifyHub,
+      verifyCompatibility: this.managerOptions.verifyCompatibility,
+      seedDir: this.managerOptions.seedDir,
+      config: {
+        ...this.managerOptions.baseConfig,
+        ...(serverArgs.length > 0 ? { "antigravity.serverArgs": serverArgs } : {}),
+      },
+      log: (lvl, msg) => this.managerOptions.log(lvl, `[${poolKey}] ${msg}`),
+      onNotify: this.managerOptions.onNotify,
+    })
+
+    this.managers.set(poolKey, mgr)
+    return mgr
+  }
+
+  getActiveManager(requestedAccountId) {
+    const key = this._resolvePoolKey(requestedAccountId)
+    return this._getOrCreateManager(key)
+  }
+
+  async ensureActiveHub(requestedAccountId) {
+    const key = this._resolvePoolKey(requestedAccountId)
+    const mgr = this._getOrCreateManager(key)
+    const active = mgr.getActive() || (await mgr.start())
+    return { key, manager: mgr, active }
+  }
+
+  async start() {
+    const { manager, active } = await this.ensureActiveHub(this.activeAccountId)
+    manager.startAutoUpdateLoop()
+    this._writeAccountsState()
+    return active
+  }
+
+  async stopAll() {
+    for (const mgr of this.managers.values()) {
+      await mgr.stop().catch(() => {})
+    }
+    this.managers.clear()
+    this.pendingLoginPromises.clear()
+  }
+
+  async getStatus(requestedAccountId) {
+    const key = this._resolvePoolKey(requestedAccountId)
+    const mgr = this._getOrCreateManager(key)
+    return {
+      ...mgr.getStatus(),
+      hubHealthy: await mgr.checkHealth(),
+      accountMode: this.accountMode,
+      activeAccountId: this.activeAccountId,
+      accounts: Array.from(this.knownAccounts),
+      runningHubs: Array.from(this.managers.entries())
+        .filter(([, m]) => Boolean(m.getActive()))
+        .map(([k, m]) => ({ accountId: k, version: m.getActive().version, port: m.getActive().port })),
+    }
+  }
+
+  /**
+   * Reads official authentication state directly from `agy --hub` (`GetAuthStatus` + `GetUserStatus`).
+   */
+  async getAuthStatus(requestedAccountId) {
+    const { key, active } = await this.ensureActiveHub(requestedAccountId)
+    const authRes = await forwardToOriginalHub(active, {
+      method: "POST",
+      path: RPC_GET_AUTH_STATUS,
+      body: {},
+      timeoutMs: 10_000,
+    })
+    const authResult = authRes.body?.authResult || {}
+    const signedIn = authResult.hasValidAuth === true
+
+    let email = null
+    let userName = null
+    let planName = null
+    if (signedIn) {
+      try {
+        const userRes = await forwardToOriginalHub(active, {
+          method: "POST",
+          path: RPC_GET_USER_STATUS,
+          body: {},
+          timeoutMs: 8_000,
+        })
+        const us = userRes.body?.userStatus || {}
+        email = us.email || null
+        userName = us.name || null
+        planName = userRes.body?.planInfo?.planName || us.planStatus?.planInfo?.planName || null
+      } catch {
+        // optional enrichment
+      }
+    }
+
+    return {
+      ok: authRes.status >= 200 && authRes.status < 300,
+      signedIn,
+      hasValidAuth: signedIn,
+      email,
+      userName,
+      planName,
+      authMode: authResult.authMode || null,
+      projectId: authResult.projectId || null,
+      licenseType: authResult.licenseType || null,
+      organizationName: authResult.organizationName || null,
+      uiMessage: authResult.uiMessage || null,
+      accountId: key,
+      accountMode: this.accountMode,
+      activeAccountId: this.activeAccountId,
+      accounts: Array.from(this.knownAccounts),
+    }
+  }
+
+  /**
+   * Initiates official Antigravity Google OAuth login inside `agy --hub`
+   * (same exact flow as clicking "Sign In" in VS Code, switched to auth-code mode for headless/remote use).
+   */
+  async startLogin(requestedAccountId, options = {}) {
+    const { key, active } = await this.ensureActiveHub(requestedAccountId)
+
+    // Fire official Login RPC asynchronously (it stays pending while user completes browser OAuth)
+    const loginPromise = forwardToOriginalHub(active, {
+      method: "POST",
+      path: RPC_LOGIN,
+      body: {
+        unified: true,
+        ...(options.enableBusinessLogin ? { enableBusinessLogin: true } : {}),
+      },
+      timeoutMs: 300_000,
+    }).catch(() => null)
+    this.pendingLoginPromises.set(key, loginPromise)
+
+    // Switch active login session to auth-code mode (headless-safe: returns official Google OAuth URL)
+    let session = null
+    const deadline = Date.now() + (options.waitMs ?? 8000)
+    while (Date.now() < deadline) {
+      await sleep(200)
+      const switched = await forwardToOriginalHub(active, {
+        method: "POST",
+        path: RPC_SWITCH_TO_AUTH_CODE,
+        body: { openBrowser: false },
+        timeoutMs: 5_000,
+      }).catch(() => null)
+      if (switched?.status >= 200 && switched.status < 300 && switched.body?.authUrl) {
+        session = switched.body
+        break
+      }
+      const polled = await forwardToOriginalHub(active, {
+        method: "POST",
+        path: RPC_GET_LOGIN_SESSION,
+        body: {},
+        timeoutMs: 5_000,
+      }).catch(() => null)
+      if (polled?.status >= 200 && polled.status < 300 && polled.body?.authUrl) {
+        session = polled.body
+        break
+      }
+    }
+
+    return {
+      ok: Boolean(session?.authUrl),
+      active: Boolean(session?.active ?? session?.authUrl),
+      authUrl: session?.authUrl || null,
+      mode: session?.mode || "auth_code",
+      accountId: key,
+      accountMode: this.accountMode,
+    }
+  }
+
+  async submitAuthCode(code, requestedAccountId) {
+    const cleanCode = String(code || "").trim()
+    if (!cleanCode) {
+      throw new Error("Authorization code is required")
+    }
+    const { key, active } = await this.ensureActiveHub(requestedAccountId)
+    const res = await forwardToOriginalHub(active, {
+      method: "POST",
+      path: RPC_SUBMIT_AUTH_CODE,
+      body: { code: cleanCode },
+      timeoutMs: 20_000,
+    })
+    const accepted = res.body?.accepted === true
+    const retryError = res.body?.retryError || null
+    if (accepted) {
+      // Wait briefly for pending Login RPC to finalize credential persistence in agy --hub
+      const pending = this.pendingLoginPromises.get(key)
+      if (pending) {
+        await Promise.race([pending, sleep(3000)])
+        this.pendingLoginPromises.delete(key)
+      }
+    }
+    const status = await this.getAuthStatus(key)
+    return {
+      ok: accepted && !retryError,
+      accepted,
+      retryError,
+      status,
+    }
+  }
+
+  async cancelLogin(requestedAccountId) {
+    const { key, active } = await this.ensureActiveHub(requestedAccountId)
+    this.pendingLoginPromises.delete(key)
+    await forwardToOriginalHub(active, {
+      method: "POST",
+      path: RPC_CANCEL_LOGIN,
+      body: {},
+      timeoutMs: 5_000,
+    }).catch(() => {})
+    return { ok: true, accountId: key }
+  }
+
+  /**
+   * Signs out inside `agy --hub` via official `AuthLogout` RPC (identical to VS Code Sign Out).
+   */
+  async signOut(requestedAccountId) {
+    const { key, active } = await this.ensureActiveHub(requestedAccountId)
+    this.pendingLoginPromises.delete(key)
+    const res = await forwardToOriginalHub(active, {
+      method: "POST",
+      path: RPC_AUTH_LOGOUT,
+      body: {},
+      timeoutMs: 10_000,
+    })
+    const status = await this.getAuthStatus(key)
+    return {
+      ok: res.status >= 200 && res.status < 300,
+      accountId: key,
+      status,
+    }
+  }
+
+  /**
+   * Account switching workflow supporting both config-selectable modes:
+   *  - Mode A (`single_hub`): Signs out current account on the single `agy --hub` (`AuthLogout`)
+   *    and optionally initiates official `Login` so the user signs in to the next account.
+   *  - Mode B (`per_account_hub`): Activates/spawns the isolated `agy --hub` for `targetAccountId`
+   *    with its own `--app_data_dir` and switches active pointer immediately (no re-login if already signed in).
+   */
+  async switchAccount({ accountId, autoStartLogin = true } = {}) {
+    const targetId = sanitizeAccountId(accountId || "default")
+    this.knownAccounts.add(targetId)
+    this.activeAccountId = targetId
+    this._writeAccountsState()
+
+    if (this.accountMode === "single_hub") {
+      await this.signOut("default")
+      if (autoStartLogin) {
+        const login = await this.startLogin("default")
+        return {
+          ok: true,
+          mode: "single_hub",
+          accountId: targetId,
+          requiresLogin: true,
+          login,
+        }
+      }
+      return {
+        ok: true,
+        mode: "single_hub",
+        accountId: targetId,
+        requiresLogin: true,
+      }
+    }
+
+    // Mode B: isolated agy --hub process & app_data_dir per account
+    const { manager } = await this.ensureActiveHub(targetId)
+    manager.startAutoUpdateLoop()
+    const status = await this.getAuthStatus(targetId)
+    if (!status.signedIn && autoStartLogin) {
+      const login = await this.startLogin(targetId)
+      return {
+        ok: true,
+        mode: "per_account_hub",
+        accountId: targetId,
+        requiresLogin: true,
+        status,
+        login,
+      }
+    }
+    return {
+      ok: true,
+      mode: "per_account_hub",
+      accountId: targetId,
+      requiresLogin: !status.signedIn,
+      status,
+    }
+  }
+}

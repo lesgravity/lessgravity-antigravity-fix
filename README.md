@@ -12,9 +12,14 @@
    - Проверка работоспособности каждой версии (`activate()` → `csrfToken` + `port` → `/healthz` + ConnectRPC `GetAuthStatus`).
    - Если новая версия несовместима — уведомление в лог/KV и автоматический перебор более ранних версий назад до первой рабочей.
    - До `maxCachedWorking` (по умолчанию 5) подтверждённых рабочих версий сохраняются на диске в `state.json`, поэтому откат работает полностью без сети.
-5. **Минимальная граница**:
-   - Запросы через `/api/plugins/ext/<pluginId>/hub/*` пробрасываются напрямую в локальный `agy --hub` с `x-codeium-csrf-token` и строгой защитой от SSRF/подмены хоста.
-   - В `provider.beforeRequest` не добавляются никакие сторонние заголовки, которых нет в оригинальном клиенте.
+5. **Все запросы к моделям через `agy --hub`**:
+   - Плагин поднимает локальный loopback-мост (`127.0.0.1:0`) и в `provider.beforeRequest` перенаправляет запросы Lessgravity с `cloudcode-pa.googleapis.com/v1internal:*` на этот мост (`replaceHeaders: true`, полностью сбрасывая `Authorization` и `User-Agent` Lessgravity).
+   - Стриминговые текстовые запросы идут через ConnectRPC `StreamModelResponse` (`application/connect+json`, 5-байтное фреймирование `deltaText`/`deltaThinking`), запросы с инструментами и unary — через `GetModelResponse` (`toolCalls`, `thinkingSignature`, `usage`).
+6. **Вход и смена аккаунтов внутри плагина**:
+   - Авторизация целиком в `agy --hub`: `GetAuthStatus`, `GetUserStatus`, `Login`, `SwitchLoginToAuthCode`, `SubmitLoginAuthCode`, `CancelLogin`, `AuthLogout`. Lessgravity просто дёргает `/api/providers/antigravity/auth/*` (или `/api/plugins/ext/<id>/auth/*`).
+   - Два режима смены аккаунтов (выбор в настройке `accountMode`):
+     - **A (`single_hub`, по умолчанию, как в VS Code)**: один процесс `agy --hub`, смена аккаунта через `AuthLogout` → `Login`.
+     - **B (`per_account_hub`)**: отдельный `agy --hub` и `--app_data_dir=antigravity-<accountId>` на каждый аккаунт.
 
 ## Установка в Lessgravity
 
@@ -39,6 +44,8 @@ lessgravity-antigravity-fix/
 │       ├── vscode-shim.mjs      # Минимальный headless vscode API shim
 │       ├── loader.mjs           # require() оригинального extension.js и проверка /healthz + ConnectRPC
 │       ├── version-manager.mjs  # Автообновление, сериализация мьютексом, уведомления и оффлайн-откат
+│       ├── hub-protocol.mjs     # Трансляция Gemini <-> agy --hub (GetModelResponse + 5-байт ConnectRPC StreamModelResponse)
+│       ├── auth-manager.mjs     # Вход/выход внутри agy --hub и режимы смены аккаунтов A (single_hub) / B (per_account_hub)
 │       ├── boundary.mjs         # Безопасный проброс запросов в loopback agy --hub
 │       ├── wrapper.mjs          # ESM ре-экспорт activate() / deactivate()
 │       └── wrapper.cjs          # CJS ре-экспорт activate() / deactivate()

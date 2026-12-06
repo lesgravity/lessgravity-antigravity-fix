@@ -1,8 +1,12 @@
+import { randomBytes } from "node:crypto"
 import { join } from "node:path"
+import { AntigravityAccountManager } from "./lib/auth-manager.mjs"
 import { forwardToOriginalHub } from "./lib/boundary.mjs"
-import { AntigravityVersionManager } from "./lib/version-manager.mjs"
+import { startHubBridgeServer } from "./lib/hub-protocol.mjs"
 
-let manager = null
+let accountManager = null
+let bridgeServer = null
+const bridgeToken = randomBytes(24).toString("hex")
 let signalsBound = false
 let consecutiveIncompatibleResponses = 0
 const INCOMPATIBLE_THRESHOLD = 3
@@ -11,13 +15,11 @@ function bindShutdownSignals() {
   if (signalsBound) return
   signalsBound = true
   const shutdown = () => {
-    const m = manager
-    manager = null
-    if (m) {
-      m.stop().finally(() => process.exit(0))
-    } else {
-      process.exit(0)
-    }
+    const mgr = accountManager
+    const srv = bridgeServer
+    accountManager = null
+    bridgeServer = null
+    Promise.all([mgr?.stopAll?.().catch(() => {}), srv?.close?.().catch(() => {})]).finally(() => process.exit(0))
   }
   process.once("SIGTERM", shutdown)
   process.once("SIGINT", shutdown)
@@ -25,13 +27,20 @@ function bindShutdownSignals() {
 
 /**
  * Lessgravity Engine Plugin Platform v2 entry point.
- * Runs in an isolated plugin worker process (`runtime: "cross-platform"`).
+ *
+ * 1. Routes all Antigravity model requests through the unmodified official `agy --hub`
+ *    via a loopback-only bridge (`provider.beforeRequest` rewrites `v1internal:*` -> loopback bridge
+ *    and strips Lessgravity's Authorization/User-Agent headers).
+ * 2. Keeps authentication (`Sign In` / `Sign Out` / `GetAuthStatus`) strictly inside `agy --hub`.
+ * 3. Supports config-selectable account switching:
+ *    - Mode A (`single_hub`, default — matches real VS Code): one `agy --hub`, AuthLogout -> Login.
+ *    - Mode B (`per_account_hub`): isolated `agy --hub` + `--app_data_dir` per account.
  */
 export default {
   async onStart(ctx) {
     bindShutdownSignals()
     const cfg = (await ctx.settings.get().catch(() => ({}))) || {}
-    const storeDir = join(ctx.plugin.dataDir || process.cwd(), "vsix-store")
+    const dataDir = ctx.plugin.dataDir || process.cwd()
 
     const notify = (ev) => {
       const msg = ev?.message || JSON.stringify(ev)
@@ -47,8 +56,10 @@ export default {
         .catch(() => {})
     }
 
-    manager = new AntigravityVersionManager({
-      storeDir,
+    accountManager = new AntigravityAccountManager({
+      dataDir,
+      accountMode: cfg.accountMode === "per_account_hub" ? "per_account_hub" : "single_hub",
+      defaultAccountId: typeof cfg.defaultAccountId === "string" ? cfg.defaultAccountId : "default",
       appSignature: `lessgravity-${ctx.plugin.version || "1.0"}`,
       pinnedVersion: typeof cfg.pinnedVersion === "string" ? cfg.pinnedVersion : "",
       checkIntervalHours: Number(cfg.checkIntervalHours) || 6,
@@ -60,12 +71,22 @@ export default {
       onNotify: notify,
     })
 
-    // Boot asynchronously so initial VSIX + agy binary download never hits worker init RPC timeout
-    manager
+    bridgeServer = await startHubBridgeServer({
+      bridgeToken,
+      resolveHub: async (requestedAccountId) => {
+        if (!accountManager) return null
+        const { active } = await accountManager.ensureActiveHub(requestedAccountId)
+        return active
+      },
+    })
+    ctx.info(`Antigravity loopback bridge listening on ${bridgeServer.baseUrl} (mode=${accountManager.accountMode})`)
+
+    // Boot VSIX + official agy --hub asynchronously so initial download never hits worker init timeout
+    accountManager
       .start()
-      .then((active) => {
-        manager?.startAutoUpdateLoop()
-        return ctx.storage.set("status", manager?.getStatus() || { activeVersion: active.version })
+      .then(async () => {
+        const status = await accountManager?.getStatus()
+        if (status) await ctx.storage.set("status", status)
       })
       .catch((err) => {
         ctx.error(`Antigravity VSIX boot failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -73,47 +94,95 @@ export default {
   },
 
   async onStop() {
-    if (!manager) return
-    const m = manager
-    manager = null
-    await m.stop()
+    const mgr = accountManager
+    const srv = bridgeServer
+    accountManager = null
+    bridgeServer = null
+    await Promise.all([mgr?.stopAll?.().catch(() => {}), srv?.close?.().catch(() => {})])
   },
 
-  async onAction(actionId, _payload, ctx) {
-    if (!manager) {
-      throw new Error("Antigravity wrapper is not initialized")
+  async onAction(actionId, payload = {}, ctx) {
+    if (!accountManager) {
+      throw new Error("Antigravity plugin is not initialized")
     }
+    const accountId = typeof payload.accountId === "string" ? payload.accountId : undefined
+
     if (actionId === "check_update") {
-      const res = await manager.checkForUpdates()
-      await ctx.storage.set("status", manager.getStatus()).catch(() => {})
-      return { ...res, status: manager.getStatus() }
+      const mgr = accountManager.getActiveManager(accountId)
+      const res = await mgr.checkForUpdates()
+      const status = await accountManager.getStatus(accountId)
+      await ctx.storage.set("status", status).catch(() => {})
+      return { ...res, status }
     }
     if (actionId === "rollback") {
-      const restored = await manager.rollback("user_requested_rollback")
-      await ctx.storage.set("status", manager.getStatus()).catch(() => {})
-      return { ok: true, version: restored.version, status: manager.getStatus() }
+      const mgr = accountManager.getActiveManager(accountId)
+      const restored = await mgr.rollback("user_requested_rollback")
+      const status = await accountManager.getStatus(accountId)
+      await ctx.storage.set("status", status).catch(() => {})
+      return { ok: true, version: restored.version, status }
     }
-    return { status: manager.getStatus(), hubHealthy: await manager.checkHealth() }
+    if (actionId === "auth_status") {
+      return await accountManager.getAuthStatus(accountId)
+    }
+    if (actionId === "auth_login") {
+      return await accountManager.startLogin(accountId, payload)
+    }
+    if (actionId === "auth_submit_code") {
+      return await accountManager.submitAuthCode(payload.code, accountId)
+    }
+    if (actionId === "auth_logout") {
+      return await accountManager.signOut(accountId)
+    }
+    if (actionId === "switch_account") {
+      return await accountManager.switchAccount({
+        accountId,
+        autoStartLogin: payload.autoStartLogin !== false,
+      })
+    }
+    return await accountManager.getStatus(accountId)
   },
 
   async onHttpRequest(req) {
-    if (!manager) {
-      return { status: 503, body: { error: "Antigravity wrapper not ready" } }
+    if (!accountManager) {
+      return { status: 503, body: { error: "Antigravity plugin not ready" } }
     }
+    const body = req.body && typeof req.body === "object" ? req.body : {}
+    const accountId =
+      typeof body.accountId === "string"
+        ? body.accountId
+        : typeof req.query?.accountId === "string"
+          ? req.query.accountId
+          : undefined
+
     if (req.path === "/status") {
+      return { status: 200, body: await accountManager.getStatus(accountId) }
+    }
+    if (req.path === "/auth/status" && req.method === "GET") {
+      return { status: 200, body: await accountManager.getAuthStatus(accountId) }
+    }
+    if (req.path === "/auth/login" && req.method === "POST") {
+      return { status: 200, body: await accountManager.startLogin(accountId, body) }
+    }
+    if (req.path === "/auth/submit-code" && req.method === "POST") {
+      return { status: 200, body: await accountManager.submitAuthCode(body.code, accountId) }
+    }
+    if (req.path === "/auth/cancel" && req.method === "POST") {
+      return { status: 200, body: await accountManager.cancelLogin(accountId) }
+    }
+    if (req.path === "/auth/logout" && req.method === "POST") {
+      return { status: 200, body: await accountManager.signOut(accountId) }
+    }
+    if (req.path === "/auth/switch-account" && req.method === "POST") {
       return {
         status: 200,
-        body: {
-          ...manager.getStatus(),
-          hubHealthy: await manager.checkHealth(),
-        },
+        body: await accountManager.switchAccount({
+          accountId,
+          autoStartLogin: body.autoStartLogin !== false,
+        }),
       }
     }
     if (req.path.startsWith("/hub/")) {
-      const active = manager.getActive()
-      if (!active?.hubUrl) {
-        return { status: 503, body: { error: "Original Antigravity hub is not active yet" } }
-      }
+      const { active } = await accountManager.ensureActiveHub(accountId)
       const hubSubPath = req.path.slice("/hub".length) || "/"
       return await forwardToOriginalHub(active, {
         method: req.method,
@@ -127,18 +196,42 @@ export default {
   },
 
   provider: {
-    // Strictly zero fabricated upstream headers — never alter original request fingerprint
-    async beforeRequest() {
-      return null
+    /**
+     * Redirects ALL Lessgravity `antigravity` model requests away from direct
+     * `cloudcode-pa.googleapis.com/v1internal` and into our loopback bridge -> unmodified `agy --hub`.
+     * Strips Lessgravity Authorization/User-Agent headers completely (`replaceHeaders: true`).
+     */
+    async beforeRequest(reqCtx) {
+      if (!bridgeServer || !accountManager) return null
+      const mgr = accountManager.getActiveManager(reqCtx.accountId)
+      if (!mgr.getActive()?.hubUrl) return null
+
+      let targetPath = "/v1internal:generateContent"
+      try {
+        const parsed = new URL(reqCtx.url)
+        targetPath = `${parsed.pathname}${parsed.search}`
+      } catch {
+        // default unary path
+      }
+
+      return {
+        url: `${bridgeServer.baseUrl}${targetPath}`,
+        replaceHeaders: true,
+        headers: {
+          "Content-Type": "application/json",
+          "X-Plugin-Bridge-Token": bridgeToken,
+          ...(reqCtx.accountId ? { "X-Antigravity-Account-Id": String(reqCtx.accountId) } : {}),
+        },
+      }
     },
 
-    // Monitors upstream compatibility errors (HTTP 426 / repeated 403) and triggers VSIX update/rollback
     async afterResponse(resCtx, ctx) {
-      if (!manager) return
+      if (!accountManager) return
+      const mgr = accountManager.getActiveManager(resCtx.accountId)
       if (resCtx.status === 426) {
         consecutiveIncompatibleResponses = 0
         ctx.warn("Upstream returned HTTP 426 (client outdated) — checking for latest Antigravity VSIX...")
-        void manager.checkForUpdates().catch(() => {})
+        void mgr.checkForUpdates().catch(() => {})
         return
       }
       if (resCtx.status >= 200 && resCtx.status < 300) {
@@ -149,8 +242,8 @@ export default {
         consecutiveIncompatibleResponses++
         if (consecutiveIncompatibleResponses >= INCOMPATIBLE_THRESHOLD) {
           consecutiveIncompatibleResponses = 0
-          ctx.warn("Repeated HTTP 403 from upstream — triggering Antigravity VSIX update/rollback check")
-          void manager.checkForUpdates().catch(() => {})
+          ctx.warn("Repeated HTTP 403 — triggering Antigravity VSIX update/rollback check")
+          void mgr.checkForUpdates().catch(() => {})
         }
       }
     },

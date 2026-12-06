@@ -1,6 +1,6 @@
 {
   "name": "lessgravity-antigravity-fix",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Minimal VSIX loader, JS re-export wrapper, and rollback-capable version manager for google.google-antigravity.",
   "type": "module",
   "main": "./server/lib/wrapper.cjs",

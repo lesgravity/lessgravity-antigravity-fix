@@ -1,7 +1,7 @@
 {
   "name": "lessgravity-antigravity-fix",
-  "version": "1.0.0",
-  "description": "Minimal VSIX loader, JS re-export wrapper, and auto-updating version manager for official Google Antigravity extension.",
+  "version": "1.1.0",
+  "description": "Minimal VSIX loader, JS re-export wrapper, agy --hub request bridge, native auth, and rollback-capable version manager for Google Antigravity.",
   "runtime": "cross-platform",
   "allowedScopes": ["global", "user"],
   "capabilities": ["service", "provider", "routes", "ui"],
@@ -27,7 +27,43 @@
         "method": "GET",
         "path": "/status",
         "auth": "user",
-        "description": "Active Antigravity VSIX version, cached working versions, and hub health"
+        "description": "Active Antigravity VSIX version, account mode, cached working versions, and hub health"
+      },
+      {
+        "method": "GET",
+        "path": "/auth/status",
+        "auth": "user",
+        "description": "Native agy --hub authentication status (GetAuthStatus + GetUserStatus)"
+      },
+      {
+        "method": "POST",
+        "path": "/auth/login",
+        "auth": "user",
+        "description": "Start official Antigravity Google OAuth login inside agy --hub"
+      },
+      {
+        "method": "POST",
+        "path": "/auth/submit-code",
+        "auth": "user",
+        "description": "Complete headless Antigravity login with OAuth auth code"
+      },
+      {
+        "method": "POST",
+        "path": "/auth/cancel",
+        "auth": "user",
+        "description": "Cancel active login session inside agy --hub"
+      },
+      {
+        "method": "POST",
+        "path": "/auth/logout",
+        "auth": "user",
+        "description": "Sign out of Antigravity inside agy --hub (AuthLogout)"
+      },
+      {
+        "method": "POST",
+        "path": "/auth/switch-account",
+        "auth": "user",
+        "description": "Switch Antigravity account according to configured accountMode (A: single_hub / B: per_account_hub)"
       },
       {
         "method": "ALL",
@@ -39,6 +75,21 @@
   },
   "ui": {
     "actions": [
+      {
+        "id": "auth_login",
+        "label": "Войти в Antigravity",
+        "target": "server"
+      },
+      {
+        "id": "auth_logout",
+        "label": "Выйти из Antigravity",
+        "target": "server"
+      },
+      {
+        "id": "auth_status",
+        "label": "Проверить статус входа",
+        "target": "server"
+      },
       {
         "id": "check_update",
         "label": "Проверить обновление VSIX",
@@ -52,6 +103,26 @@
     ]
   },
   "settingsSchema": [
+    {
+      "key": "accountMode",
+      "label": "Режим смены аккаунтов",
+      "type": "select",
+      "default": "single_hub",
+      "description": "A (single_hub): один agy --hub как в VS Code, смена через Выйти -> Войти. B (per_account_hub): отдельный agy --hub и app_data_dir на каждый аккаунт.",
+      "options": [
+        { "value": "single_hub", "label": "A: Один agy --hub (как VS Code)" },
+        { "value": "per_account_hub", "label": "B: Отдельный процесс agy --hub на аккаунт" }
+      ],
+      "scope": "install"
+    },
+    {
+      "key": "defaultAccountId",
+      "label": "Идентификатор активного аккаунта (для режима B)",
+      "type": "string",
+      "default": "default",
+      "placeholder": "default",
+      "scope": "install"
+    },
     {
       "key": "pinnedVersion",
       "label": "Зафиксированная версия VSIX (пусто = авто)",

@@ -5,7 +5,9 @@ import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it } from "node:test"
 import { deflateRawSync } from "node:zlib"
+import { AntigravityAccountManager } from "../server/lib/auth-manager.mjs"
 import { forwardToOriginalHub, resolveSafeHubUrl } from "../server/lib/boundary.mjs"
+import { encodeConnectFrame, startHubBridgeServer } from "../server/lib/hub-protocol.mjs"
 import serverPlugin from "../server/index.mjs"
 import { activateAndVerifyOriginal, loadOriginalExtension, safeDeactivate } from "../server/lib/loader.mjs"
 import { AntigravityVersionManager } from "../server/lib/version-manager.mjs"
@@ -84,6 +86,16 @@ const _logUri = vscodeCopy.Uri.parse("jetski-log://logs/jetski.log");
 let server = null;
 let currentPort = undefined;
 const csrfToken = "csrf_${version.replace(/\./g, "_")}";
+let signedInEmail = null;
+let loginActive = false;
+
+function encodeFrame(obj, flags = 0) {
+  const p = Buffer.from(JSON.stringify(obj), "utf8");
+  const h = Buffer.alloc(5);
+  h.writeUInt8(flags, 0);
+  h.writeUInt32BE(p.byteLength, 1);
+  return Buffer.concat([h, p]);
+}
 
 exports.activate = async function activate(context) {
   if (${JSON.stringify(mode)} === "throw_activate") {
@@ -92,6 +104,8 @@ exports.activate = async function activate(context) {
   if (${JSON.stringify(mode)} === "bad_api") {
     return { wrong: true };
   }
+  const cfg = vscodeCopy.workspace?.getConfiguration?.("antigravity");
+  const serverArgs = cfg?.inspect?.("serverArgs")?.globalValue || [];
   server = http.createServer((req, res) => {
     if (req.url === "/healthz") {
       if (${JSON.stringify(mode)} === "unhealthy") {
@@ -100,34 +114,100 @@ exports.activate = async function activate(context) {
         return;
       }
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, version: ${JSON.stringify(version)}, logUri: _logUri.toString() }));
+      res.end(JSON.stringify({ ok: true, version: ${JSON.stringify(version)}, serverArgs, logUri: _logUri.toString() }));
       return;
     }
-    if (req.url === "/exa.language_server_pb.LanguageServerService/GetAuthStatus") {
-      if (req.headers["x-codeium-csrf-token"] !== csrfToken) {
-        res.writeHead(401);
-        res.end("bad csrf");
+    if (req.headers["x-codeium-csrf-token"] !== csrfToken) {
+      res.writeHead(401);
+      res.end("bad csrf");
+      return;
+    }
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const rawBuf = Buffer.concat(chunks);
+      const rawStr = rawBuf.toString("utf8");
+      const jsonBody = (() => { try { return JSON.parse(rawStr); } catch { return {}; } })();
+
+      if (req.url === "/exa.language_server_pb.LanguageServerService/GetAuthStatus") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ authResult: { hasValidAuth: Boolean(signedInEmail), authMode: "unified" } }));
         return;
       }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ authResult: { hasValidAuth: true } }));
-      return;
-    }
-    if (req.url === "/exa.language_server_pb.LanguageServerService/Generate") {
-      let body = "";
-      req.on("data", (c) => (body += c));
-      req.on("end", () => {
+      if (req.url === "/exa.language_server_pb.LanguageServerService/GetUserStatus") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ userStatus: { email: signedInEmail, name: signedInEmail || "" }, planInfo: { planName: "Pro" } }));
+        return;
+      }
+      if (req.url === "/exa.language_server_pb.LanguageServerService/Login") {
+        loginActive = true;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ authResult: { hasValidAuth: false } }));
+        return;
+      }
+      if (req.url === "/exa.language_server_pb.LanguageServerService/SwitchLoginToAuthCode" ||
+          req.url === "/exa.language_server_pb.LanguageServerService/GetLoginSession") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ active: loginActive, authUrl: loginActive ? "https://accounts.google.com/o/oauth2/mock?port=" + currentPort : "", mode: "auth_code" }));
+        return;
+      }
+      if (req.url === "/exa.language_server_pb.LanguageServerService/SubmitLoginAuthCode") {
+        signedInEmail = (jsonBody.code || "user") + "@example.com";
+        loginActive = false;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ accepted: true, retryError: "" }));
+        return;
+      }
+      if (req.url === "/exa.language_server_pb.LanguageServerService/CancelLogin") {
+        loginActive = false;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      if (req.url === "/exa.language_server_pb.LanguageServerService/AuthLogout") {
+        signedInEmail = null;
+        loginActive = false;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      if (req.url === "/exa.language_server_pb.LanguageServerService/GetModelResponse") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          response: "Unary reply from " + ${JSON.stringify(version)},
+          thinking: "step-by-step",
+          thinkingSignature: "sig_123",
+          servedModel: jsonBody.model || "gemini-2.5-pro",
+          toolCalls: Array.isArray(jsonBody.tools) && jsonBody.tools.length > 0
+            ? [{ id: "tc_1", name: jsonBody.tools[0].name, argumentsJson: '{"x":1}', thinkingSignature: "sig_123" }]
+            : [],
+          usage: { inputTokens: 42, outputTokens: 17, cachedTokens: 5 },
+        }));
+        return;
+      }
+      if (req.url === "/exa.language_server_pb.LanguageServerService/StreamModelResponse") {
+        // Parse 5-byte ConnectRPC request envelope
+        const reqLen = rawBuf.length >= 5 ? rawBuf.readUInt32BE(1) : 0;
+        const reqJson = reqLen > 0 ? JSON.parse(rawBuf.subarray(5, 5 + reqLen).toString("utf8")) : {};
+        res.writeHead(200, { "Content-Type": "application/connect+json" });
+        res.write(encodeFrame({ deltaThinking: "thinking..." }, 0x00));
+        res.write(encodeFrame({ deltaText: "Hello " }, 0x00));
+        res.write(encodeFrame({ deltaText: reqJson.prompt || "world" }, 0x00));
+        res.end(encodeFrame({}, 0x02));
+        return;
+      }
+      if (req.url === "/exa.language_server_pb.LanguageServerService/Generate") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({
           handledByOriginalVersion: ${JSON.stringify(version)},
-          csrfOk: req.headers["x-codeium-csrf-token"] === csrfToken,
-          echo: body ? JSON.parse(body) : null,
+          csrfOk: true,
+          echo: jsonBody,
         }));
-      });
-      return;
-    }
-    res.writeHead(404);
-    res.end("not found");
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   currentPort = server.address().port;
@@ -436,6 +516,140 @@ describe("lessgravity-antigravity-fix — VSIX Loader, Re-export, Auto-Update & 
     } finally {
       await mgr.stop()
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("8. Bridges Gemini unary/tool-calls and ConnectRPC 5-byte StreamModelResponse through unmodified agy --hub", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lg-ag-bridge-"))
+    const mockMarket = createMockMarketplaceFetch([
+      { version: "1.14.0", vsixBuf: makeMockAntigravityVsix("1.14.0", "ok") },
+    ])
+    const mgr = new AntigravityVersionManager({ storeDir: dir, fetchImpl: mockMarket.fetchImpl })
+    let bridge = null
+
+    try {
+      const active = await mgr.start()
+      bridge = await startHubBridgeServer({
+        bridgeToken: "secret_bridge_tok",
+        resolveHub: async () => active,
+      })
+
+      // 1) Streaming text request -> ConnectRPC StreamModelResponse -> Gemini SSE
+      const sseRes = await fetch(`${bridge.baseUrl}/v1internal:streamGenerateContent?alt=sse`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Plugin-Bridge-Token": "secret_bridge_tok",
+        },
+        body: JSON.stringify({
+          model: "gemini-2.5-pro",
+          request: {
+            systemInstruction: { parts: [{ text: "Be concise" }] },
+            contents: [{ role: "user", parts: [{ text: "Antigravity" }] }],
+          },
+        }),
+      })
+      assert.equal(sseRes.status, 200)
+      const sseText = await sseRes.text()
+      assert.ok(sseText.includes('"thought":true'))
+      assert.ok(sseText.includes('"text":"thinking..."'))
+      assert.ok(sseText.includes('"text":"Hello "'))
+      assert.ok(sseText.includes('"text":"Antigravity"'))
+
+      // 2) Tool-calling request -> GetModelResponse unary -> Gemini JSON with functionCall + usage
+      const toolRes = await fetch(`${bridge.baseUrl}/v1internal:generateContent`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Plugin-Bridge-Token": "secret_bridge_tok",
+        },
+        body: JSON.stringify({
+          model: "gemini-2.5-pro",
+          request: {
+            contents: [{ role: "user", parts: [{ text: "Run tool" }] }],
+            tools: [{ functionDeclarations: [{ name: "read_file", description: "Read", parameters: { type: "object" } }] }],
+          },
+        }),
+      })
+      assert.equal(toolRes.status, 200)
+      const toolJson = await toolRes.json()
+      const parts = toolJson.response.candidates[0].content.parts
+      assert.ok(parts.some((p) => p.functionCall?.name === "read_file" && p.thoughtSignature === "sig_123"))
+      assert.equal(toolJson.response.usageMetadata.promptTokenCount, 42)
+      assert.equal(toolJson.response.usageMetadata.candidatesTokenCount, 17)
+      assert.equal(toolJson.response.usageMetadata.cachedContentTokenCount, 5)
+    } finally {
+      await bridge?.close?.()
+      await mgr.stop()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("9. Manages native auth in plugin and supports both Mode A (single_hub) and Mode B (per_account_hub)", async () => {
+    const dirA = mkdtempSync(join(tmpdir(), "lg-ag-mode-a-"))
+    const dirB = mkdtempSync(join(tmpdir(), "lg-ag-mode-b-"))
+    const mockMarket = createMockMarketplaceFetch([
+      { version: "1.14.0", vsixBuf: makeMockAntigravityVsix("1.14.0", "ok") },
+    ])
+
+    const mgrA = new AntigravityAccountManager({
+      dataDir: dirA,
+      accountMode: "single_hub",
+      fetchImpl: mockMarket.fetchImpl,
+    })
+    const mgrB = new AntigravityAccountManager({
+      dataDir: dirB,
+      accountMode: "per_account_hub",
+      fetchImpl: mockMarket.fetchImpl,
+    })
+
+    try {
+      // --- Mode A: single agy --hub (like VS Code), sign in -> sign out -> switch account on SAME port ---
+      const hubA1 = await mgrA.start()
+      const st0 = await mgrA.getAuthStatus()
+      assert.equal(st0.signedIn, false)
+
+      const login1 = await mgrA.startLogin()
+      assert.equal(login1.ok, true)
+      assert.ok(login1.authUrl.includes("accounts.google.com"))
+
+      const sub1 = await mgrA.submitAuthCode("alice")
+      assert.equal(sub1.accepted, true)
+      assert.equal(sub1.status.signedIn, true)
+      assert.equal(sub1.status.email, "alice@example.com")
+
+      // Switch account in Mode A: AuthLogout + Login on the EXACT same hub port
+      const swA = await mgrA.switchAccount({ accountId: "bob", autoStartLogin: true })
+      assert.equal(swA.mode, "single_hub")
+      assert.equal(swA.requiresLogin, true)
+      assert.ok(swA.login.authUrl.includes(String(hubA1.port)))
+      const sub2 = await mgrA.submitAuthCode("bob")
+      assert.equal(sub2.status.email, "bob@example.com")
+      assert.equal((await mgrA.getStatus()).runningHubs.length, 1)
+
+      // --- Mode B: separate agy --hub process & app_data_dir per account ---
+      await mgrB.start()
+      await mgrB.startLogin("default")
+      await mgrB.submitAuthCode("personal")
+
+      const swB = await mgrB.switchAccount({ accountId: "work", autoStartLogin: true })
+      assert.equal(swB.mode, "per_account_hub")
+      assert.equal(swB.requiresLogin, true)
+      await mgrB.submitAuthCode("work_acct", "work")
+
+      // Now BOTH isolated hubs are running on distinct ports and switching back needs ZERO re-login!
+      const statusB = await mgrB.getStatus()
+      assert.equal(statusB.runningHubs.length, 2)
+      assert.notEqual(statusB.runningHubs[0].port, statusB.runningHubs[1].port)
+
+      const swBack = await mgrB.switchAccount({ accountId: "default", autoStartLogin: true })
+      assert.equal(swBack.requiresLogin, false)
+      assert.equal(swBack.status.email, "personal@example.com")
+    } finally {
+      await mgrA.stopAll()
+      await mgrB.stopAll()
+      rmSync(dirA, { recursive: true, force: true })
+      rmSync(dirB, { recursive: true, force: true })
     }
   })
 })
