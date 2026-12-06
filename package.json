@@ -1,7 +1,28 @@
 {
   "name": "lessgravity-antigravity-fix",
   "version": "1.1.0",
-  "description": "Minimal VSIX loader, JS re-export wrapper, and rollback-capable version manager for google.google-antigravity.",
+  "description": "Minimal VSIX loader, JS re-export wrapper, agy --hub ConnectRPC bridge, native auth, and rollback-capable version manager for Google Antigravity in Lessgravity.",
+  "license": "MIT",
+  "author": "Lessgravity",
+  "homepage": "https://github.com/lesgravity/lessgravity-antigravity-fix#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lesgravity/lessgravity-antigravity-fix.git"
+  },
+  "bugs": {
+    "url": "https://github.com/lesgravity/lessgravity-antigravity-fix/issues"
+  },
+  "keywords": [
+    "lessgravity",
+    "lessgravity-plugin",
+    "antigravity",
+    "google-antigravity",
+    "vsix",
+    "vscode-extension",
+    "connectrpc",
+    "provider-middleware",
+    "nodejs"
+  ],
   "type": "module",
   "main": "./server/lib/wrapper.cjs",
   "exports": {
