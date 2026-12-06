@@ -7,6 +7,32 @@ import { createHeadlessExtensionContext, createHeadlessVscodeApi } from "./vscod
 let activeVscodeOverride = null
 let moduleLoadPatched = false
 const originalModuleLoad = Module._load
+let activationEnvTail = Promise.resolve()
+
+function withSerializedEnv(envOverrides, fn) {
+  if (!envOverrides || Object.keys(envOverrides).length === 0) {
+    return fn()
+  }
+  const run = async () => {
+    const saved = {}
+    for (const [k, v] of Object.entries(envOverrides)) {
+      saved[k] = Object.prototype.hasOwnProperty.call(process.env, k) ? process.env[k] : undefined
+      if (v === undefined || v === null) delete process.env[k]
+      else process.env[k] = String(v)
+    }
+    try {
+      return await fn()
+    } finally {
+      for (const [k, prev] of Object.entries(saved)) {
+        if (prev === undefined) delete process.env[k]
+        else process.env[k] = prev
+      }
+    }
+  }
+  const next = activationEnvTail.then(run, run)
+  activationEnvTail = next.catch(() => {})
+  return next
+}
 
 function ensureModuleLoadHook() {
   if (moduleLoadPatched) return
@@ -147,21 +173,21 @@ export async function activateAndVerifyOriginal(loaded, options = {}) {
       vscodeApi: loaded.vscodeApi || createHeadlessVscodeApi({ config: options.config }),
     })
 
-  // Keep vscode shim active while original activate() lazily initializes internals
-  const prevOverride = activeVscodeOverride
-  if (loaded.vscodeApi) {
-    ensureModuleLoadHook()
-    activeVscodeOverride = loaded.vscodeApi
-  }
-
-  let api
-  try {
-    api = await loaded.exports.activate(context)
-  } finally {
+  // Keep vscode shim & optional per-account HOME env active while original activate() spawns agy --hub
+  const api = await withSerializedEnv(options.envOverrides, async () => {
+    const prevOverride = activeVscodeOverride
     if (loaded.vscodeApi) {
-      activeVscodeOverride = prevOverride
+      ensureModuleLoadHook()
+      activeVscodeOverride = loaded.vscodeApi
     }
-  }
+    try {
+      return await loaded.exports.activate(context)
+    } finally {
+      if (loaded.vscodeApi) {
+        activeVscodeOverride = prevOverride
+      }
+    }
+  })
 
   // Verify the exact API surface returned by google.google-antigravity's activate()
   if (!api || typeof api !== "object" || typeof api.csrfToken !== "string" || !api.csrfToken) {

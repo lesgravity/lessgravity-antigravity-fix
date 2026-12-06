@@ -1,16 +1,53 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { forwardToOriginalHub } from "./boundary.mjs"
 import { AntigravityVersionManager } from "./version-manager.mjs"
 
 const RPC_GET_AUTH_STATUS = "/exa.language_server_pb.LanguageServerService/GetAuthStatus"
 const RPC_GET_USER_STATUS = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
+const RPC_GET_LOAD_CODE_ASSIST = "/exa.language_server_pb.LanguageServerService/GetLoadCodeAssist"
+const RPC_GET_AVAILABLE_MODELS = "/exa.language_server_pb.LanguageServerService/GetAvailableModels"
+const RPC_RETRIEVE_QUOTA_SUMMARY = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
+const RPC_GET_CASCADE_MODEL_CONFIG = "/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData"
 const RPC_LOGIN = "/exa.language_server_pb.LanguageServerService/Login"
 const RPC_GET_LOGIN_SESSION = "/exa.language_server_pb.LanguageServerService/GetLoginSession"
 const RPC_SWITCH_TO_AUTH_CODE = "/exa.language_server_pb.LanguageServerService/SwitchLoginToAuthCode"
 const RPC_SUBMIT_AUTH_CODE = "/exa.language_server_pb.LanguageServerService/SubmitLoginAuthCode"
 const RPC_CANCEL_LOGIN = "/exa.language_server_pb.LanguageServerService/CancelLogin"
 const RPC_AUTH_LOGOUT = "/exa.language_server_pb.LanguageServerService/AuthLogout"
+
+function prepareIsolatedAccountHome(dataDir, poolKey) {
+  const accountHome = join(dataDir, "accounts", poolKey, "home")
+  const geminiDir = join(accountHome, ".gemini")
+  mkdirSync(geminiDir, { recursive: true })
+  mkdirSync(join(accountHome, ".config"), { recursive: true })
+  mkdirSync(join(accountHome, ".local", "share"), { recursive: true })
+
+  // Share the official `agy` binary across isolated account homes without duplicating downloads,
+  // while keeping `$HOME/.gemini/antigravity` auth credentials 100% isolated per account.
+  const binLink = join(geminiDir, "bin")
+  if (!existsSync(binLink)) {
+    try {
+      lstatSync(binLink)
+    } catch {
+      const hostBin = join(homedir(), ".gemini", "bin")
+      const sharedBin = existsSync(hostBin) ? hostBin : join(dataDir, "shared-gemini-bin")
+      if (!existsSync(sharedBin)) mkdirSync(sharedBin, { recursive: true })
+      try {
+        symlinkSync(sharedBin, binLink, "dir")
+      } catch {
+        // non-fatal if symlink unsupported
+      }
+    }
+  }
+
+  return {
+    HOME: accountHome,
+    XDG_CONFIG_HOME: join(accountHome, ".config"),
+    XDG_DATA_HOME: join(accountHome, ".local", "share"),
+  }
+}
 
 function sanitizeAccountId(raw) {
   const clean = String(raw || "default")
@@ -45,7 +82,7 @@ export class AntigravityAccountManager {
     this.dataDir = resolve(options.dataDir)
     this.sharedVsixStoreDir = join(this.dataDir, "vsix-store")
     this.accountsStatePath = join(this.dataDir, "accounts-state.json")
-    this.accountMode = options.accountMode === "per_account_hub" ? "per_account_hub" : "single_hub"
+    this.accountMode = options.accountMode === "single_hub" ? "single_hub" : "per_account_hub"
     this.managerOptions = {
       extensionId: options.extensionId,
       appSignature: options.appSignature || "lessgravity",
@@ -115,23 +152,25 @@ export class AntigravityAccountManager {
     const existing = this.managers.get(poolKey)
     if (existing) return existing
 
-    const isIsolated = this.accountMode === "per_account_hub" && poolKey !== "default"
+    const isIsolated = this.accountMode === "per_account_hub"
     const accountDataDir = isIsolated ? join(this.dataDir, "accounts", poolKey) : this.dataDir
     mkdirSync(accountDataDir, { recursive: true })
 
-    // In Mode B, pass isolated `--app_data_dir=antigravity-<accountId>` via official `antigravity.serverArgs`
-    // (which extension.js appends to `agy --hub` command line) AND isolate runtime storageDir per account.
-    // TODO(verify): verify on live multi-account Linux/macOS run whether `agy` stores OAuth refresh
-    // credentials strictly inside `$HOME/.gemini/<app_data_dir>/` or also under `$HOME/.gemini/config/`.
+    // In Mode B (`per_account_hub`), isolate BOTH `--app_data_dir` AND `HOME` / XDG dirs per account
+    // (empirically verified against `agy`: isolated HOME guarantees completely separate OAuth credentials
+    // per Lessgravity account while sharing the unpacked VSIX store and `agy` binary).
+    const envOverrides = isIsolated ? prepareIsolatedAccountHome(this.dataDir, poolKey) : null
     const existingArgs = Array.isArray(this.managerOptions.baseConfig["antigravity.serverArgs"])
       ? [...this.managerOptions.baseConfig["antigravity.serverArgs"]]
       : []
-    const serverArgs = isIsolated
+    const serverArgs = isIsolated && poolKey !== "default"
       ? [...existingArgs.filter((a) => !String(a).startsWith("--app_data_dir=")), `--app_data_dir=antigravity-${poolKey}`]
       : existingArgs
 
     const mgr = new AntigravityVersionManager({
-      storeDir: isIsolated ? join(accountDataDir, "vsix-store") : this.sharedVsixStoreDir,
+      storeDir: this.sharedVsixStoreDir,
+      runtimeStorageDir: join(accountDataDir, "runtime-state"),
+      envOverrides,
       extensionId: this.managerOptions.extensionId,
       appSignature: this.managerOptions.appSignature,
       pinnedVersion: this.managerOptions.pinnedVersion,
@@ -250,6 +289,48 @@ export class AntigravityAccountManager {
   }
 
   /**
+   * Synchronizes an account's complete profile, subscription tier, available models,
+   * and multi-window quotas 100% through official `agy --hub` RPCs (zero direct Google API calls).
+   */
+  async syncAccount(requestedAccountId) {
+    const authStatus = await this.getAuthStatus(requestedAccountId)
+    if (!authStatus.signedIn) {
+      return {
+        ok: false,
+        signedIn: false,
+        authStatus,
+        loadCodeAssist: null,
+        availableModels: null,
+        quotaSummary: null,
+        cascadeModelConfigData: null,
+      }
+    }
+
+    const { active } = await this.ensureActiveHub(requestedAccountId)
+    const callSafe = (path, body = {}, timeoutMs = 15_000) =>
+      forwardToOriginalHub(active, { method: "POST", path, body, timeoutMs })
+        .then((r) => (r.status >= 200 && r.status < 300 ? r.body : null))
+        .catch(() => null)
+
+    const [loadRaw, modelsRaw, quotaRaw, cascadeCfg] = await Promise.all([
+      callSafe(RPC_GET_LOAD_CODE_ASSIST, {}),
+      callSafe(RPC_GET_AVAILABLE_MODELS, { forceRefresh: true }),
+      callSafe(RPC_RETRIEVE_QUOTA_SUMMARY, { forceRefresh: true }),
+      callSafe(RPC_GET_CASCADE_MODEL_CONFIG, {}),
+    ])
+
+    return {
+      ok: true,
+      signedIn: true,
+      authStatus,
+      loadCodeAssist: loadRaw?.response || loadRaw || null,
+      availableModels: modelsRaw?.response || modelsRaw || null,
+      quotaSummary: quotaRaw?.response || quotaRaw || null,
+      cascadeModelConfigData: cascadeCfg || null,
+    }
+  }
+
+  /**
    * Initiates official Antigravity Google OAuth login inside `agy --hub`
    * (same exact flow as clicking "Sign In" in VS Code, switched to auth-code mode for headless/remote use).
    */
@@ -305,12 +386,23 @@ export class AntigravityAccountManager {
     }
   }
 
-  async submitAuthCode(code, requestedAccountId) {
-    const cleanCode = String(code || "").trim()
+  async submitAuthCode(rawInput, requestedAccountId) {
+    let cleanCode = String(rawInput || "").trim()
+    if (cleanCode.startsWith("http://") || cleanCode.startsWith("https://")) {
+      try {
+        const parsed = new URL(cleanCode)
+        cleanCode = parsed.searchParams.get("code") || cleanCode
+      } catch {
+        // use as-is
+      }
+    }
+    cleanCode = cleanCode.split("#")[0].trim()
     if (!cleanCode) {
       throw new Error("Authorization code is required")
     }
     const { key, active } = await this.ensureActiveHub(requestedAccountId)
+    this.knownAccounts.add(key)
+    this._writeAccountsState()
     const res = await forwardToOriginalHub(active, {
       method: "POST",
       path: RPC_SUBMIT_AUTH_CODE,

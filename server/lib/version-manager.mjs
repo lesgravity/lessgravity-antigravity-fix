@@ -27,6 +27,8 @@ export class AntigravityVersionManager {
     this.vscodeApi = options.vscodeApi
     this.context = options.context
     this.config = options.config || {}
+    this.envOverrides = options.envOverrides || null
+    this.runtimeStorageDir = options.runtimeStorageDir || null
     this.verifyHub = options.verifyHub !== false
     this.verifyCompatibility = options.verifyCompatibility
     this.seedDir = options.seedDir || null
@@ -86,8 +88,9 @@ export class AntigravityVersionManager {
     })
     return await activateAndVerifyOriginal(loaded, {
       context: this.context,
-      storageDir: this.store.getVersionDir(version),
+      storageDir: this.runtimeStorageDir || this.store.getVersionDir(version),
       config: this.config,
+      envOverrides: this.envOverrides,
       verifyHub: this.verifyHub,
       verifyCompatibility: this.verifyCompatibility,
     })

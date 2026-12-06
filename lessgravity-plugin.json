@@ -1,6 +1,6 @@
 {
   "name": "lessgravity-antigravity-fix",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Minimal VSIX loader, JS re-export wrapper, agy --hub request bridge, native auth, and rollback-capable version manager for Google Antigravity.",
   "author": "Lessgravity",
   "homepage": "https://github.com/lesgravity/lessgravity-antigravity-fix",
@@ -77,6 +77,12 @@
         "description": "Switch Antigravity account according to configured accountMode (A: single_hub / B: per_account_hub)"
       },
       {
+        "method": "GET",
+        "path": "/account/sync",
+        "auth": "user",
+        "description": "Full account sync via official agy --hub (GetAuthStatus, GetUserStatus, GetLoadCodeAssist, GetAvailableModels, RetrieveUserQuotaSummary, GetCascadeModelConfigData)"
+      },
+      {
         "method": "ALL",
         "path": "/hub/*",
         "auth": "user",
@@ -86,21 +92,6 @@
   },
   "ui": {
     "actions": [
-      {
-        "id": "auth_login",
-        "label": "Войти в Antigravity",
-        "target": "server"
-      },
-      {
-        "id": "auth_logout",
-        "label": "Выйти из Antigravity",
-        "target": "server"
-      },
-      {
-        "id": "auth_status",
-        "label": "Проверить статус входа",
-        "target": "server"
-      },
       {
         "id": "check_update",
         "label": "Проверить обновление VSIX",
@@ -116,22 +107,14 @@
   "settingsSchema": [
     {
       "key": "accountMode",
-      "label": "Режим смены аккаунтов",
+      "label": "Режим изоляции аккаунтов",
       "type": "select",
-      "default": "single_hub",
-      "description": "A (single_hub): один agy --hub как в VS Code, смена через Выйти -> Войти. B (per_account_hub): отдельный agy --hub и app_data_dir на каждый аккаунт.",
+      "default": "per_account_hub",
+      "description": "B (per_account_hub, рекомендуется): отдельный изолированный agy --hub и HOME на каждый аккаунт из раздела «Аккаунты». A (single_hub): один общий процесс agy --hub как в VS Code.",
       "options": [
-        { "value": "single_hub", "label": "A: Один agy --hub (как VS Code)" },
-        { "value": "per_account_hub", "label": "B: Отдельный процесс agy --hub на аккаунт" }
+        { "value": "per_account_hub", "label": "B: Отдельный изолированный agy --hub на каждый аккаунт" },
+        { "value": "single_hub", "label": "A: Один agy --hub (как VS Code)" }
       ],
-      "scope": "install"
-    },
-    {
-      "key": "defaultAccountId",
-      "label": "Идентификатор активного аккаунта (для режима B)",
-      "type": "string",
-      "default": "default",
-      "placeholder": "default",
       "scope": "install"
     },
     {

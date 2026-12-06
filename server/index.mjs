@@ -58,7 +58,7 @@ export default {
 
     accountManager = new AntigravityAccountManager({
       dataDir,
-      accountMode: cfg.accountMode === "per_account_hub" ? "per_account_hub" : "single_hub",
+      accountMode: cfg.accountMode === "single_hub" ? "single_hub" : "per_account_hub",
       defaultAccountId: typeof cfg.defaultAccountId === "string" ? cfg.defaultAccountId : "default",
       appSignature: `lessgravity-${ctx.plugin.version || "1.0"}`,
       pinnedVersion: typeof cfg.pinnedVersion === "string" ? cfg.pinnedVersion : "",
@@ -157,6 +157,9 @@ export default {
     if (req.path === "/status") {
       return { status: 200, body: await accountManager.getStatus(accountId) }
     }
+    if (req.path === "/account/sync" && req.method === "GET") {
+      return { status: 200, body: await accountManager.syncAccount(accountId) }
+    }
     if (req.path === "/auth/status" && req.method === "GET") {
       return { status: 200, body: await accountManager.getAuthStatus(accountId) }
     }
@@ -199,12 +202,15 @@ export default {
     /**
      * Redirects ALL Lessgravity `antigravity` model requests away from direct
      * `cloudcode-pa.googleapis.com/v1internal` and into our loopback bridge -> unmodified `agy --hub`.
+     * FAIL-CLOSED: never returns null to allow direct cloudcode-pa.googleapis.com fallback!
      * Strips Lessgravity Authorization/User-Agent headers completely (`replaceHeaders: true`).
      */
     async beforeRequest(reqCtx) {
-      if (!bridgeServer || !accountManager) return null
-      const mgr = accountManager.getActiveManager(reqCtx.accountId)
-      if (!mgr.getActive()?.hubUrl) return null
+      if (!bridgeServer || !accountManager) {
+        throw new Error(
+          "Официальный плагин Antigravity (agy --hub) ещё инициализируется — прямой запрос в обход плагина заблокирован."
+        )
+      }
 
       let targetPath = "/v1internal:generateContent"
       try {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
 import { createRequire } from "node:module"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
@@ -171,17 +171,78 @@ exports.activate = async function activate(context) {
         res.end("{}");
         return;
       }
-      if (req.url === "/exa.language_server_pb.LanguageServerService/GetModelResponse") {
+      if (req.url === "/exa.language_server_pb.LanguageServerService/GetLoadCodeAssist") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({
-          response: "Unary reply from " + ${JSON.stringify(version)},
+          response: {
+            cloudaicompanionProject: "proj-agy-1",
+            paidTier: { id: "g1-pro-tier", name: "Google AI Pro" },
+          },
+        }));
+        return;
+      }
+      if (req.url === "/exa.language_server_pb.LanguageServerService/GetAvailableModels") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          response: {
+            models: {
+              "gemini-4-neon": {
+                displayName: "Gemini 4 Neon",
+                quotaInfo: { remainingFraction: 0.92, resetTime: "2026-12-07T06:00:00Z" },
+              },
+              "gemini-2.5-pro": {
+                displayName: "Gemini 2.5 Pro",
+                quotaInfo: { remainingFraction: 1.0, resetTime: "2026-12-07T06:00:00Z" },
+              },
+            },
+          },
+        }));
+        return;
+      }
+      if (req.url === "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ response: { quotaGroups: [] } }));
+        return;
+      }
+      if (req.url === "/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          clientModelConfigs: [
+            {
+              label: "Gemini 4 Neon",
+              modelId: "gemini-4-neon",
+              modelOrAlias: { model: "MODEL_PLACEHOLDER_M77" },
+            },
+            {
+              label: "Gemini 2.5 Pro",
+              modelId: "gemini-2.5-pro",
+              modelOrAlias: { model: "MODEL_GOOGLE_GEMINI_2_5_PRO" },
+            },
+          ],
+        }));
+        return;
+      }
+      if (req.url === "/exa.language_server_pb.LanguageServerService/GetModelResponse") {
+        if (jsonBody.model && !/^MODEL_[A-Z0-9_]+$/.test(jsonBody.model)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ code: "invalid_argument", message: "invalid enum value for model: " + jsonBody.model }));
+          return;
+        }
+        if (jsonBody.thinkingLevel && !/^GET_MODEL_RESPONSE_THINKING_LEVEL_/.test(jsonBody.thinkingLevel)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ code: "invalid_argument", message: "invalid enum value for thinkingLevel: " + jsonBody.thinkingLevel }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          response: "Unary reply from " + ${JSON.stringify(version)} + " model=" + jsonBody.model + " lvl=" + (jsonBody.thinkingLevel || ""),
           thinking: "step-by-step",
           thinkingSignature: "sig_123",
-          servedModel: jsonBody.model || "gemini-2.5-pro",
+          servedModel: jsonBody.model || "MODEL_GOOGLE_GEMINI_2_5_PRO",
           toolCalls: Array.isArray(jsonBody.tools) && jsonBody.tools.length > 0
             ? [{ id: "tc_1", name: jsonBody.tools[0].name, argumentsJson: '{"x":1}', thinkingSignature: "sig_123" }]
             : [],
-          usage: { inputTokens: 42, outputTokens: 17, cachedTokens: 5 },
+          usage: { inputTokens: 42, responseOutputTokens: 17, thinkingOutputTokens: 9, cacheReadTokens: 5 },
         }));
         return;
       }
@@ -189,10 +250,15 @@ exports.activate = async function activate(context) {
         // Parse 5-byte ConnectRPC request envelope
         const reqLen = rawBuf.length >= 5 ? rawBuf.readUInt32BE(1) : 0;
         const reqJson = reqLen > 0 ? JSON.parse(rawBuf.subarray(5, 5 + reqLen).toString("utf8")) : {};
+        if (reqJson.model && !/^MODEL_[A-Z0-9_]+$/.test(reqJson.model)) {
+          res.writeHead(200, { "Content-Type": "application/connect+json" });
+          res.end(encodeFrame({ error: { code: "invalid_argument", message: "bad enum: " + reqJson.model } }, 0x02));
+          return;
+        }
         res.writeHead(200, { "Content-Type": "application/connect+json" });
         res.write(encodeFrame({ deltaThinking: "thinking..." }, 0x00));
         res.write(encodeFrame({ deltaText: "Hello " }, 0x00));
-        res.write(encodeFrame({ deltaText: reqJson.prompt || "world" }, 0x00));
+        res.write(encodeFrame({ deltaText: (reqJson.prompt || "world") + " [" + reqJson.model + "]" }, 0x00));
         res.end(encodeFrame({}, 0x02));
         return;
       }
@@ -480,12 +546,15 @@ describe("lessgravity-antigravity-fix — VSIX Loader, Re-export, Auto-Update & 
     assert.equal(safe.origin, "http://127.0.0.1:43097")
     assert.equal(safe.searchParams.get("alt"), "json")
 
-    // provider.beforeRequest MUST return null (never invent non-Google headers)
-    const beforeRes = await serverPlugin.provider.beforeRequest({
-      provider: "antigravity",
-      headers: { Authorization: "Bearer tok" },
-    })
-    assert.equal(beforeRes, null)
+    // provider.beforeRequest MUST fail-closed when hub bridge is not started (never leak direct cloudcode-pa fallback!)
+    await assert.rejects(
+      () =>
+        serverPlugin.provider.beforeRequest({
+          provider: "antigravity",
+          headers: { Authorization: "Bearer tok" },
+        }),
+      /заблокирован|not ready|инициализируется/i
+    )
   })
 
   it("7. Serializes concurrent lifecycle mutations via mutex and reports accurate checkHealth()", async () => {
@@ -554,7 +623,7 @@ describe("lessgravity-antigravity-fix — VSIX Loader, Re-export, Auto-Update & 
       assert.ok(sseText.includes('"thought":true'))
       assert.ok(sseText.includes('"text":"thinking..."'))
       assert.ok(sseText.includes('"text":"Hello "'))
-      assert.ok(sseText.includes('"text":"Antigravity"'))
+      assert.ok(sseText.includes('"text":"Antigravity [MODEL_GOOGLE_GEMINI_2_5_PRO]"'))
 
       // 2) Tool-calling request -> GetModelResponse unary -> Gemini JSON with functionCall + usage
       const toolRes = await fetch(`${bridge.baseUrl}/v1internal:generateContent`, {
@@ -650,6 +719,86 @@ describe("lessgravity-antigravity-fix — VSIX Loader, Re-export, Auto-Update & 
       await mgrB.stopAll()
       rmSync(dirA, { recursive: true, force: true })
       rmSync(dirB, { recursive: true, force: true })
+    }
+  })
+
+  it("10. Resolves gemini-4-neon (and effort variants) to exact Model enum, syncs models/quotas via agy --hub & hides manual auth buttons", async () => {
+    const manifest = JSON.parse(readFileSync(join(process.cwd(), "lessgravity-plugin.json"), "utf8"))
+    const actionIds = (manifest.ui?.actions || []).map((a) => a.id)
+    assert.deepEqual(actionIds, ["check_update", "rollback"])
+
+    const dir = mkdtempSync(join(tmpdir(), "lg-ag-neon-"))
+    const mockMarket = createMockMarketplaceFetch([
+      { version: "1.14.0", vsixBuf: makeMockAntigravityVsix("1.14.0", "ok") },
+    ])
+    const mgr = new AntigravityAccountManager({
+      dataDir: dir,
+      accountMode: "per_account_hub",
+      fetchImpl: mockMarket.fetchImpl,
+    })
+    let bridge = null
+
+    try {
+      await mgr.startLogin("acc_neon_1")
+      const sub = await mgr.submitAuthCode("https://antigravity.google/oauth-callback?code=neon_user&state=xyz", "acc_neon_1")
+      assert.equal(sub.ok, true)
+      assert.equal(sub.status.email, "neon_user@example.com")
+
+      // Full account sync strictly through agy --hub (GetLoadCodeAssist + GetAvailableModels + RetrieveUserQuotaSummary)
+      const sync = await mgr.syncAccount("acc_neon_1")
+      assert.equal(sync.ok, true)
+      assert.equal(sync.loadCodeAssist?.cloudaicompanionProject, "proj-agy-1")
+      assert.ok(sync.availableModels?.models?.["gemini-4-neon"])
+
+      bridge = await startHubBridgeServer({
+        bridgeToken: "tok_neon",
+        resolveHub: async (accId) => (await mgr.ensureActiveHub(accId)).active,
+      })
+
+      // Stream gemini-4-neon-high -> resolves to MODEL_PLACEHOLDER_M77 + GET_MODEL_RESPONSE_THINKING_LEVEL_HIGH!
+      const sseRes = await fetch(`${bridge.baseUrl}/v1internal:streamGenerateContent?alt=sse`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Plugin-Bridge-Token": "tok_neon",
+          "X-Antigravity-Account-Id": "acc_neon_1",
+        },
+        body: JSON.stringify({
+          model: "gemini-4-neon-high",
+          request: {
+            contents: [{ role: "user", parts: [{ text: "Test Neon" }] }],
+          },
+        }),
+      })
+      assert.equal(sseRes.status, 200)
+      const sseText = await sseRes.text()
+      assert.ok(sseText.includes("MODEL_PLACEHOLDER_M77"), `Expected MODEL_PLACEHOLDER_M77 in SSE, got: ${sseText}`)
+
+      // Unary gemini-4-neon-high -> verifies exact Model enum + exact GET_MODEL_RESPONSE_THINKING_LEVEL_HIGH + ModelUsageStats
+      const unaryRes = await fetch(`${bridge.baseUrl}/v1internal:generateContent`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Plugin-Bridge-Token": "tok_neon",
+          "X-Antigravity-Account-Id": "acc_neon_1",
+        },
+        body: JSON.stringify({
+          model: "gemini-4-neon-high",
+          request: {
+            contents: [{ role: "user", parts: [{ text: "Hello Neon" }] }],
+          },
+        }),
+      })
+      assert.equal(unaryRes.status, 200)
+      const unaryJson = await unaryRes.json()
+      const textPart = unaryJson.response.candidates[0].content.parts.find((p) => !p.thought && p.text)
+      assert.ok(textPart.text.includes("model=MODEL_PLACEHOLDER_M77"))
+      assert.ok(textPart.text.includes("lvl=GET_MODEL_RESPONSE_THINKING_LEVEL_HIGH"))
+      assert.equal(unaryJson.response.usageMetadata.thoughtsTokenCount, 9)
+    } finally {
+      await bridge?.close?.()
+      await mgr.stopAll()
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

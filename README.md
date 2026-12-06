@@ -21,10 +21,11 @@
 
 - **Ноль форков и патчей оригинала** — официальный `.vsix` распаковывается как есть в `versions/<ver>/unpacked/extension/` и исполняется оригинальным JS-кодом без единой правки.
 - **Прямой ре-экспорт API** — [`server/lib/wrapper.mjs`](./server/lib/wrapper.mjs) и [`server/lib/wrapper.cjs`](./server/lib/wrapper.cjs) ре-экспортируют `activate(context)` и `deactivate()` оригинального расширения (`{ csrfToken, get port() }`).
-- **Все запросы к моделям через `agy --hub`** — локальный loopback-мост (`127.0.0.1:0`) перехватывает запросы Lessgravity к `cloudcode-pa.googleapis.com/v1internal:*` через `provider.beforeRequest` (`replaceHeaders: true`, полностью сбрасывая `Authorization` и `User-Agent` Lessgravity) и переводит их в нативные ConnectRPC-вызовы `agy --hub`:
+- **Все запросы к моделям через `agy --hub` (fail-closed)** — локальный loopback-мост (`127.0.0.1:0`) перехватывает запросы Lessgravity к `cloudcode-pa.googleapis.com/v1internal:*` через `provider.beforeRequest` (`replaceHeaders: true`, полностью сбрасывая `Authorization` и `User-Agent` Lessgravity; при неготовности `agy --hub` прямой запрос блокируется, а не уходит напрямую в Google):
+  - Автоматически резолвит ID моделей (включая `gemini-4-neon`, `gemini-4-neon-high`, `claude-*`) в точный protobuf-enum `.exa.codeium_common_pb.Model` через `GetCascadeModelConfigData` и точные уровни `GET_MODEL_RESPONSE_THINKING_LEVEL_*`;
   - `StreamModelResponse` (`application/connect+json`, 5-байтное фреймирование `deltaText` / `deltaThinking`) для потоковых текстовых ответов;
-  - `GetModelResponse` для запросов с инструментами (`toolCalls`, `thinkingSignature`, `usage`) и unary-вызовов.
-- **Нативная авторизация внутри плагина** — вход, выход и проверка статуса целиком живут в `agy --hub` (`GetAuthStatus`, `GetUserStatus`, `Login`, `SwitchLoginToAuthCode`, `SubmitLoginAuthCode`, `CancelLogin`, `AuthLogout`). Lessgravity обращается к ним через `/api/providers/antigravity/auth/*`.
+  - `GetModelResponse` для запросов с инструментами (`toolCalls`, `thinkingSignature`, `ModelUsageStats`) и unary-вызовов.
+- **Прозрачное управление аккаунтами через стандартный UI «Аккаунты» Lessgravity** — при активном плагине Lessgravity автоматически делегирует в `agy --hub` вход (`Login` / `SwitchLoginToAuthCode` / `SubmitLoginAuthCode`), обновление моделей и квот (`GetLoadCodeAssist`, `GetAvailableModels`, `RetrieveUserQuotaSummary`) и удаление/выход (`AuthLogout`). Никаких дублирующих кнопок входа в настройках плагина и никаких прямых запросов Lessgravity к `cloudcode-pa.googleapis.com`.
 - **Два режима смены аккаунтов (A / B)** — переключение в настройках плагина без потери сессии.
 - **Автообновление и оффлайн-откат** — регулярная проверка Marketplace, health-проба (`activate()` → `/healthz` + `GetAuthStatus`), перебор более ранних версий при поломке и кэш подтверждённых рабочих версий в `state.json` для мгновенного оффлайн-отката.
 - **Headless-совместимость (Linux Docker / macOS / Node 22+)** — встроенный минимальный `vscode`-shim (`server/lib/vscode-shim.mjs`) без единой внешней npm-зависимости.
@@ -56,7 +57,7 @@ flowchart LR
 https://github.com/lesgravity/lessgravity-antigravity-fix
 ```
 
-3. Откройте **Настройки плагина** и нажмите **«Войти в Antigravity»** (авторизация пройдёт штатно через `agy --hub`).
+3. В разделе **Аккаунты → Добавить аккаунт → Google Antigravity** войдите в нужные Google-аккаунты — Lessgravity автоматически проведёт вход, синхронизацию моделей/квот и все запросы в чат через официальный `agy --hub`.
 
 ### Способ 2: Локальная папка (Desktop)
 
@@ -72,8 +73,8 @@ git clone https://github.com/lesgravity/lessgravity-antigravity-fix.git
 
 | Режим | Значение | Как работает | Соответствие VS Code |
 | :--- | :--- | :--- | :--- |
-| **A (по умолчанию)** | `single_hub` | Один процесс `agy --hub`. Смена аккаунта выполняется через `AuthLogout` → `Login` с тем же `app_data_dir`. | **Полностью идентично VS Code** |
-| **B (мульти-изоляция)** | `per_account_hub` | Отдельный процесс `agy --hub` и изолированный `--app_data_dir=antigravity-<accountId>` на каждый аккаунт. | Полная изоляция состояния, выше расход RAM |
+| **B (по умолчанию)** | `per_account_hub` | Отдельный процесс `agy --hub`, изолированный `HOME` и `--app_data_dir=antigravity-<accountId>` на каждый аккаунт из раздела «Аккаунты» (общий бинарь `agy` и VSIX-кэш). | Полная изоляция нескольких аккаунтов одновременно |
+| **A (один хаб)** | `single_hub` | Один процесс `agy --hub`. Смена аккаунта выполняется через `AuthLogout` → `Login`. | **Полностью идентично VS Code** |
 
 ---
 
@@ -81,8 +82,7 @@ git clone https://github.com/lesgravity/lessgravity-antigravity-fix.git
 
 | Ключ | Тип | По умолчанию | Описание |
 | :--- | :--- | :--- | :--- |
-| `accountMode` | `select` | `single_hub` | Режим смены аккаунтов: `single_hub` (A) или `per_account_hub` (B). |
-| `defaultAccountId` | `string` | `default` | Идентификатор активного аккаунта для режима B (`per_account_hub`). |
+| `accountMode` | `select` | `per_account_hub` | Режим изоляции аккаунтов: `per_account_hub` (B) или `single_hub` (A). |
 | `pinnedVersion` | `string` | `""` | Зафиксировать конкретную версию VSIX (например `1.14.0`); пусто = автообновление. |
 | `checkIntervalHours` | `number` | `6` | Интервал фоновой проверки обновлений в VS Code Marketplace (`1–168` ч). |
 | `maxCachedWorking` | `number` | `5` | Сколько подтверждённых рабочих версий хранить на диске для оффлайн-отката (`1–20`). |
@@ -97,9 +97,10 @@ git clone https://github.com/lesgravity/lessgravity-antigravity-fix.git
 | Метод | Путь | Авторизация | Назначение |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/status` | `user` | Активная версия VSIX, режим аккаунтов, кэш рабочих версий и состояние `agy --hub` |
+| `GET` | `/account/sync` | `user` | Полная синхронизация аккаунта (`GetAuthStatus`, `GetUserStatus`, `GetLoadCodeAssist`, `GetAvailableModels`, `RetrieveUserQuotaSummary`, `GetCascadeModelConfigData`) |
 | `GET` | `/auth/status` | `user` | Нативный статус входа (`GetAuthStatus` + `GetUserStatus`) |
 | `POST` | `/auth/login` | `user` | Запуск официального Google OAuth-входа внутри `agy --hub` |
-| `POST` | `/auth/submit-code` | `user` | Завершение headless-входа по OAuth-коду |
+| `POST` | `/auth/submit-code` | `user` | Завершение входа по OAuth-коду / URL |
 | `POST` | `/auth/cancel` | `user` | Отмена активной попытки входа |
 | `POST` | `/auth/logout` | `user` | Выход из аккаунта (`AuthLogout`) |
 | `POST` | `/auth/switch-account` | `user` | Смена аккаунта согласно выбранному `accountMode` (A / B) |
@@ -107,11 +108,10 @@ git clone https://github.com/lesgravity/lessgravity-antigravity-fix.git
 
 ### UI-кнопки в карточке настроек плагина
 
-- **Войти в Antigravity** (`auth_login`)
-- **Выйти из Antigravity** (`auth_logout`)
-- **Проверить статус входа** (`auth_status`)
 - **Проверить обновление VSIX** (`check_update`)
 - **Откатиться на предыдущую рабочую версию** (`rollback`)
+
+*(Вход, выход, список аккаунтов и обновление квот управляются напрямую через основной интерфейс «Аккаунты» Lessgravity.)*
 
 ---
 
