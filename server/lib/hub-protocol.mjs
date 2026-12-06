@@ -291,6 +291,7 @@ export function geminiPayloadToAgyModelRequest(rawBody) {
 
     const textChunks = []
     const thinkingChunks = []
+    const mediaItems = []
     let thinkingSignature = ""
     const toolCalls = []
     const toolResponses = []
@@ -308,6 +309,13 @@ export function geminiPayloadToAgyModelRequest(rawBody) {
         textChunks.push(p.text)
       }
 
+      if (p.inlineData && typeof p.inlineData === "object" && typeof p.inlineData.data === "string") {
+        mediaItems.push({
+          mimeType: String(p.inlineData.mimeType || p.inlineData.mime_type || "application/octet-stream"),
+          inlineData: p.inlineData.data,
+        })
+      }
+
       if (p.functionCall && typeof p.functionCall === "object") {
         toolCalls.push({
           id: String(p.functionCall.id || `call_${messages.length}_${toolCalls.length}`),
@@ -321,7 +329,7 @@ export function geminiPayloadToAgyModelRequest(rawBody) {
         const respVal = p.functionResponse.response
         toolResponses.push({
           role: "GET_MODEL_RESPONSE_MESSAGE_ROLE_TOOL",
-          toolCallId: String(p.functionResponse.id || p.functionResponse.name || ""),
+          toolCallId: String(p.functionResponse.id || p.functionResponse.name || `call_${messages.length}_${toolResponses.length}`),
           text: typeof respVal === "string" ? respVal : JSON.stringify(respVal ?? {}),
           toolResultIsError: Boolean(respVal && typeof respVal === "object" && respVal.error),
         })
@@ -330,7 +338,7 @@ export function geminiPayloadToAgyModelRequest(rawBody) {
 
     if (toolResponses.length > 0) {
       for (const tr of toolResponses) messages.push(tr)
-      if (textChunks.length === 0 && toolCalls.length === 0) continue
+      if (textChunks.length === 0 && toolCalls.length === 0 && mediaItems.length === 0) continue
     }
 
     const text = textChunks.join("")
@@ -346,6 +354,7 @@ export function geminiPayloadToAgyModelRequest(rawBody) {
 
     const msgObj = { role: mappedRole }
     if (text) msgObj.text = text
+    if (mediaItems.length > 0) msgObj.media = mediaItems
     if (thinking) msgObj.thinking = thinking
     if (thinkingSignature) msgObj.thinkingSignature = thinkingSignature
     if (toolCalls.length > 0) msgObj.toolCalls = toolCalls
@@ -371,11 +380,12 @@ export function geminiPayloadToAgyModelRequest(rawBody) {
   const { effortLevel } = splitModelEffortSuffix(model)
   const thinkingLevel = mapThinkingBudgetToLevel(inner.generationConfig?.thinkingConfig?.thinkingBudget) || effortLevel
 
+  // Live agy --hub rejects requests combining `messages` with top-level `prompt` or `media`
+  // (`invalid_argument: messages cannot be combined with prompt or media`).
   const reqObj = {
     ...(model ? { model } : {}),
     ...(systemPrompt ? { systemPrompt } : {}),
-    ...(messages.length > 0 ? { messages } : {}),
-    ...(lastUserText ? { prompt: lastUserText } : {}),
+    ...(messages.length > 0 ? { messages } : lastUserText ? { prompt: lastUserText } : {}),
     ...(tools.length > 0 ? { tools } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
   }

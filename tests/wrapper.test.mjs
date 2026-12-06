@@ -223,6 +223,11 @@ exports.activate = async function activate(context) {
         return;
       }
       if (req.url === "/exa.language_server_pb.LanguageServerService/GetModelResponse") {
+        if (Array.isArray(jsonBody.messages) && jsonBody.messages.length > 0 && (jsonBody.prompt || jsonBody.media)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ code: "invalid_argument", message: "messages cannot be combined with prompt or media" }));
+          return;
+        }
         if (jsonBody.model && !/^MODEL_[A-Z0-9_]+$/.test(jsonBody.model)) {
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ code: "invalid_argument", message: "invalid enum value for model: " + jsonBody.model }));
@@ -250,15 +255,23 @@ exports.activate = async function activate(context) {
         // Parse 5-byte ConnectRPC request envelope
         const reqLen = rawBuf.length >= 5 ? rawBuf.readUInt32BE(1) : 0;
         const reqJson = reqLen > 0 ? JSON.parse(rawBuf.subarray(5, 5 + reqLen).toString("utf8")) : {};
+        if (Array.isArray(reqJson.messages) && reqJson.messages.length > 0 && (reqJson.prompt || reqJson.media)) {
+          res.writeHead(200, { "Content-Type": "application/connect+json" });
+          res.end(encodeFrame({ error: { code: "invalid_argument", message: "messages cannot be combined with prompt or media" } }, 0x02));
+          return;
+        }
         if (reqJson.model && !/^MODEL_[A-Z0-9_]+$/.test(reqJson.model)) {
           res.writeHead(200, { "Content-Type": "application/connect+json" });
           res.end(encodeFrame({ error: { code: "invalid_argument", message: "bad enum: " + reqJson.model } }, 0x02));
           return;
         }
+        const lastMsgText = Array.isArray(reqJson.messages) && reqJson.messages.length > 0
+          ? reqJson.messages[reqJson.messages.length - 1]?.text
+          : reqJson.prompt;
         res.writeHead(200, { "Content-Type": "application/connect+json" });
         res.write(encodeFrame({ deltaThinking: "thinking..." }, 0x00));
         res.write(encodeFrame({ deltaText: "Hello " }, 0x00));
-        res.write(encodeFrame({ deltaText: (reqJson.prompt || "world") + " [" + reqJson.model + "]" }, 0x00));
+        res.write(encodeFrame({ deltaText: (lastMsgText || "world") + " [" + reqJson.model + "]" }, 0x00));
         res.end(encodeFrame({}, 0x02));
         return;
       }
