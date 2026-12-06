@@ -5,9 +5,38 @@ const UNARY_MODEL_RPC = "/exa.language_server_pb.LanguageServerService/GetModelR
 const STREAM_MODEL_RPC = "/exa.language_server_pb.LanguageServerService/StreamModelResponse"
 const CASCADE_MODEL_CONFIG_RPC = "/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData"
 const USER_STATUS_RPC = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
+const AUTH_STATUS_RPC = "/exa.language_server_pb.LanguageServerService/GetAuthStatus"
 
 const MODEL_ENUM_CACHE_TTL_MS = 5 * 60 * 1000
+const AUTH_VALID_CACHE_TTL_MS = 30_000
 const modelCatalogCache = new Map() // hubUrl -> { fetchedAt, byKey: Map<string, string>, availableLabels: string[] }
+const authValidCache = new Map() // hubUrl -> { checkedAt }
+
+const UNAUTHENTICATED_MESSAGE =
+  "Аккаунт не авторизован внутри официального плагина Antigravity (agy --hub). Удалите старый аккаунт и войдите заново через «Аккаунты → Добавить → Google Antigravity»."
+
+async function ensureHubAuthenticated(hub) {
+  const cached = authValidCache.get(hub.hubUrl)
+  if (cached && Date.now() - cached.checkedAt < AUTH_VALID_CACHE_TTL_MS) {
+    return true
+  }
+  try {
+    const res = await callHubJsonRpc(hub, AUTH_STATUS_RPC, {}, 6_000)
+    if (res.status >= 200 && res.status < 300 && res.json) {
+      if (res.json?.authResult?.hasValidAuth === true) {
+        authValidCache.set(hub.hubUrl, { checkedAt: Date.now() })
+        return true
+      }
+      if (res.json?.authResult && res.json.authResult.hasValidAuth === false) {
+        authValidCache.delete(hub.hubUrl)
+        return false
+      }
+    }
+  } catch {
+    // fallback to attempting the RPC directly
+  }
+  return true
+}
 
 const STATIC_MODEL_ENUM_FALLBACKS = new Map([
   ["gemini-2.5-pro", "MODEL_GOOGLE_GEMINI_2_5_PRO"],
@@ -653,10 +682,22 @@ export async function startHubBridgeServer({ bridgeToken, resolveHub }) {
       const accountId = typeof req.headers["x-antigravity-account-id"] === "string"
         ? req.headers["x-antigravity-account-id"].trim()
         : undefined
-      const hub = await resolveHub(accountId)
+      const proxyUrl = typeof req.headers["x-antigravity-proxy-url"] === "string"
+        ? req.headers["x-antigravity-proxy-url"].trim()
+        : undefined
+      const hub = await resolveHub(accountId, { proxyUrl })
       if (!hub?.hubUrl || !hub?.csrfToken) {
         res.writeHead(503, { "Content-Type": "application/json" })
         res.end(JSON.stringify({ error: { message: "Antigravity agy --hub is not running" } }))
+        return
+      }
+
+      // Check native auth state BEFORE hitting GetModelResponse so unsigned legacy accounts return
+      // a crystal-clear HTTP 401 instead of opaque `MODEL_UNSPECIFIED` / HTTP 502!
+      const signedIn = await ensureHubAuthenticated(hub)
+      if (!signedIn) {
+        res.writeHead(401, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: { message: UNAUTHENTICATED_MESSAGE } }))
         return
       }
 
@@ -689,15 +730,17 @@ export async function startHubBridgeServer({ bridgeToken, resolveHub }) {
       const unary = await callAgyUnaryModel(hub, agyRequest)
       if (unary.status < 200 || unary.status >= 300 || !unary.json) {
         const errCode = String(unary.json?.code || "").toLowerCase()
-        const httpStatus = errCode ? mapConnectErrorStatus(errCode) : unary.status || 502
+        const errMsg = String(unary.json?.message || unary.text || "")
+        const isNotLoggedIn =
+          errCode === "unauthenticated" ||
+          /not logged into antigravity|no_token|unauthenticated/i.test(errMsg)
+        const httpStatus = isNotLoggedIn ? 401 : errCode ? mapConnectErrorStatus(errCode) : unary.status || 502
+        if (httpStatus === 401) {
+          authValidCache.delete(hub.hubUrl)
+        }
         const bodyOut =
           httpStatus === 401
-            ? JSON.stringify({
-                error: {
-                  message:
-                    "Аккаунт не авторизован внутри официального плагина Antigravity (agy --hub). Войдите в аккаунт через раздел «Аккаунты» Lessgravity (прямые запросы заблокированы).",
-                },
-              })
+            ? JSON.stringify({ error: { message: UNAUTHENTICATED_MESSAGE } })
             : unary.text || JSON.stringify({ error: { message: "agy --hub error" } })
         res.writeHead(httpStatus, { "Content-Type": "application/json" })
         res.end(bodyOut)

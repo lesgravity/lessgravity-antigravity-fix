@@ -616,6 +616,23 @@ describe("lessgravity-antigravity-fix — VSIX Loader, Re-export, Auto-Update & 
         resolveHub: async () => active,
       })
 
+      // 0) Before sign-in, bridge MUST return HTTP 401 with a clear message (never HTTP 502 / MODEL_UNSPECIFIED!)
+      const unauthRes = await fetch(`${bridge.baseUrl}/v1internal:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Plugin-Bridge-Token": "secret_bridge_tok" },
+        body: JSON.stringify({ model: "gemini-2.5-pro", request: { contents: [{ role: "user", parts: [{ text: "Hi" }] }] } }),
+      })
+      assert.equal(unauthRes.status, 401)
+      const unauthJson = await unauthRes.json()
+      assert.ok(/не авторизован/i.test(unauthJson.error?.message || ""))
+
+      // Sign in the mock hub natively
+      await forwardToOriginalHub(active, {
+        method: "POST",
+        path: "/exa.language_server_pb.LanguageServerService/SubmitLoginAuthCode",
+        body: { code: "bridge_user" },
+      })
+
       // 1) Streaming text request -> ConnectRPC StreamModelResponse -> Gemini SSE
       const sseRes = await fetch(`${bridge.baseUrl}/v1internal:streamGenerateContent?alt=sse`, {
         method: "POST",

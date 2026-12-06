@@ -17,6 +17,35 @@ const RPC_SUBMIT_AUTH_CODE = "/exa.language_server_pb.LanguageServerService/Subm
 const RPC_CANCEL_LOGIN = "/exa.language_server_pb.LanguageServerService/CancelLogin"
 const RPC_AUTH_LOGOUT = "/exa.language_server_pb.LanguageServerService/AuthLogout"
 
+function normalizeProxyUrl(raw) {
+  const s = String(raw || "").trim()
+  if (!s) return ""
+  try {
+    const u = new URL(s)
+    if (u.protocol === "http:" || u.protocol === "https:" || u.protocol === "socks5:" || u.protocol === "socks5h:") {
+      return u.toString().replace(/\/+$/, "")
+    }
+  } catch {
+    // ignore malformed proxy URL
+  }
+  return ""
+}
+
+function buildProxyEnv(proxyUrl) {
+  const clean = normalizeProxyUrl(proxyUrl)
+  if (!clean) return {}
+  return {
+    HTTP_PROXY: clean,
+    HTTPS_PROXY: clean,
+    ALL_PROXY: clean,
+    http_proxy: clean,
+    https_proxy: clean,
+    all_proxy: clean,
+    NO_PROXY: "127.0.0.1,localhost,::1",
+    no_proxy: "127.0.0.1,localhost,::1",
+  }
+}
+
 function prepareIsolatedAccountHome(dataDir, poolKey) {
   const accountHome = join(dataDir, "accounts", poolKey, "home")
   const geminiDir = join(accountHome, ".gemini")
@@ -104,6 +133,7 @@ export class AntigravityAccountManager {
     this.activeAccountId = sanitizeAccountId(options.defaultAccountId || persisted.activeAccountId || "default")
     this.knownAccounts = new Set(persisted.accounts.length > 0 ? persisted.accounts : [this.activeAccountId])
     this.managers = new Map() // accountKey -> AntigravityVersionManager
+    this.managerProxyUrls = new Map() // accountKey -> string
     this.pendingLoginPromises = new Map()
   }
 
@@ -148,7 +178,8 @@ export class AntigravityAccountManager {
     return sanitizeAccountId(requestedAccountId || this.activeAccountId)
   }
 
-  _getOrCreateManager(poolKey) {
+  _getOrCreateManager(poolKey, proxyUrl = "") {
+    const cleanProxy = normalizeProxyUrl(proxyUrl)
     const existing = this.managers.get(poolKey)
     if (existing) return existing
 
@@ -159,7 +190,13 @@ export class AntigravityAccountManager {
     // In Mode B (`per_account_hub`), isolate BOTH `--app_data_dir` AND `HOME` / XDG dirs per account
     // (empirically verified against `agy`: isolated HOME guarantees completely separate OAuth credentials
     // per Lessgravity account while sharing the unpacked VSIX store and `agy` binary).
-    const envOverrides = isIsolated ? prepareIsolatedAccountHome(this.dataDir, poolKey) : null
+    // When Lessgravity provides an account's sing-box proxy URL (`http://127.0.0.1:<port>`),
+    // inject `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` + `NO_PROXY=127.0.0.1,localhost,::1` so `agy --hub`
+    // routes all outbound Google traffic natively through that account's assigned proxy/country!
+    const homeEnv = isIsolated ? prepareIsolatedAccountHome(this.dataDir, poolKey) : {}
+    const proxyEnv = buildProxyEnv(cleanProxy)
+    const combinedEnv = { ...homeEnv, ...proxyEnv }
+    const envOverrides = Object.keys(combinedEnv).length > 0 ? combinedEnv : null
     const existingArgs = Array.isArray(this.managerOptions.baseConfig["antigravity.serverArgs"])
       ? [...this.managerOptions.baseConfig["antigravity.serverArgs"]]
       : []
@@ -190,17 +227,27 @@ export class AntigravityAccountManager {
     })
 
     this.managers.set(poolKey, mgr)
+    this.managerProxyUrls.set(poolKey, cleanProxy)
     return mgr
   }
 
-  getActiveManager(requestedAccountId) {
+  getActiveManager(requestedAccountId, proxyUrl = "") {
     const key = this._resolvePoolKey(requestedAccountId)
-    return this._getOrCreateManager(key)
+    return this._getOrCreateManager(key, proxyUrl)
   }
 
-  async ensureActiveHub(requestedAccountId) {
+  async ensureActiveHub(requestedAccountId, options = {}) {
     const key = this._resolvePoolKey(requestedAccountId)
-    const mgr = this._getOrCreateManager(key)
+    const requestedProxy = normalizeProxyUrl(options?.proxyUrl)
+    const prevProxy = this.managerProxyUrls.get(key) || ""
+    // If Lessgravity assigned/changed the account's sing-box proxy URL, cleanly restart this hub with the new proxy env
+    if (requestedProxy && this.managers.has(key) && prevProxy !== requestedProxy) {
+      const oldMgr = this.managers.get(key)
+      this.managers.delete(key)
+      this.managerProxyUrls.delete(key)
+      await oldMgr?.stop?.().catch(() => {})
+    }
+    const mgr = this._getOrCreateManager(key, requestedProxy || prevProxy)
     const active = mgr.getActive() || (await mgr.start())
     return { key, manager: mgr, active }
   }
@@ -238,8 +285,8 @@ export class AntigravityAccountManager {
   /**
    * Reads official authentication state directly from `agy --hub` (`GetAuthStatus` + `GetUserStatus`).
    */
-  async getAuthStatus(requestedAccountId) {
-    const { key, active } = await this.ensureActiveHub(requestedAccountId)
+  async getAuthStatus(requestedAccountId, options = {}) {
+    const { key, active } = await this.ensureActiveHub(requestedAccountId, options)
     const authRes = await forwardToOriginalHub(active, {
       method: "POST",
       path: RPC_GET_AUTH_STATUS,
@@ -292,8 +339,8 @@ export class AntigravityAccountManager {
    * Synchronizes an account's complete profile, subscription tier, available models,
    * and multi-window quotas 100% through official `agy --hub` RPCs (zero direct Google API calls).
    */
-  async syncAccount(requestedAccountId) {
-    const authStatus = await this.getAuthStatus(requestedAccountId)
+  async syncAccount(requestedAccountId, options = {}) {
+    const authStatus = await this.getAuthStatus(requestedAccountId, options)
     if (!authStatus.signedIn) {
       return {
         ok: false,
@@ -306,7 +353,7 @@ export class AntigravityAccountManager {
       }
     }
 
-    const { active } = await this.ensureActiveHub(requestedAccountId)
+    const { active } = await this.ensureActiveHub(requestedAccountId, options)
     const callSafe = (path, body = {}, timeoutMs = 15_000) =>
       forwardToOriginalHub(active, { method: "POST", path, body, timeoutMs })
         .then((r) => (r.status >= 200 && r.status < 300 ? r.body : null))
@@ -335,7 +382,7 @@ export class AntigravityAccountManager {
    * (same exact flow as clicking "Sign In" in VS Code, switched to auth-code mode for headless/remote use).
    */
   async startLogin(requestedAccountId, options = {}) {
-    const { key, active } = await this.ensureActiveHub(requestedAccountId)
+    const { key, active } = await this.ensureActiveHub(requestedAccountId, options)
 
     // Fire official Login RPC asynchronously (it stays pending while user completes browser OAuth)
     const loginPromise = forwardToOriginalHub(active, {

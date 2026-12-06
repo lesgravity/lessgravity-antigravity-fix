@@ -73,9 +73,9 @@ export default {
 
     bridgeServer = await startHubBridgeServer({
       bridgeToken,
-      resolveHub: async (requestedAccountId) => {
+      resolveHub: async (requestedAccountId, opts) => {
         if (!accountManager) return null
-        const { active } = await accountManager.ensureActiveHub(requestedAccountId)
+        const { active } = await accountManager.ensureActiveHub(requestedAccountId, opts)
         return active
       },
     })
@@ -154,17 +154,24 @@ export default {
           ? req.query.accountId
           : undefined
 
+    const proxyUrl =
+      typeof body.proxyUrl === "string"
+        ? body.proxyUrl
+        : typeof req.query?.proxyUrl === "string"
+          ? req.query.proxyUrl
+          : undefined
+
     if (req.path === "/status") {
       return { status: 200, body: await accountManager.getStatus(accountId) }
     }
     if (req.path === "/account/sync" && req.method === "GET") {
-      return { status: 200, body: await accountManager.syncAccount(accountId) }
+      return { status: 200, body: await accountManager.syncAccount(accountId, { proxyUrl }) }
     }
     if (req.path === "/auth/status" && req.method === "GET") {
-      return { status: 200, body: await accountManager.getAuthStatus(accountId) }
+      return { status: 200, body: await accountManager.getAuthStatus(accountId, { proxyUrl }) }
     }
     if (req.path === "/auth/login" && req.method === "POST") {
-      return { status: 200, body: await accountManager.startLogin(accountId, body) }
+      return { status: 200, body: await accountManager.startLogin(accountId, { ...body, proxyUrl }) }
     }
     if (req.path === "/auth/submit-code" && req.method === "POST") {
       return { status: 200, body: await accountManager.submitAuthCode(body.code, accountId) }
@@ -227,6 +234,7 @@ export default {
           "Content-Type": "application/json",
           "X-Plugin-Bridge-Token": bridgeToken,
           ...(reqCtx.accountId ? { "X-Antigravity-Account-Id": String(reqCtx.accountId) } : {}),
+          ...(reqCtx.proxyUrl ? { "X-Antigravity-Proxy-Url": String(reqCtx.proxyUrl) } : {}),
         },
       }
     },
