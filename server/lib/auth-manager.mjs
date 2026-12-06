@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, openSync, closeSync, readSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { forwardToOriginalHub } from "./boundary.mjs"
@@ -38,6 +38,7 @@ function buildProxyEnv(proxyUrl) {
     HTTP_PROXY: clean,
     HTTPS_PROXY: clean,
     ALL_PROXY: clean,
+    AG_LS_PROXY: clean,
     http_proxy: clean,
     https_proxy: clean,
     all_proxy: clean,
@@ -135,6 +136,7 @@ export class AntigravityAccountManager {
     this.managers = new Map() // accountKey -> AntigravityVersionManager
     this.managerProxyUrls = new Map() // accountKey -> string
     this.pendingLoginPromises = new Map()
+    this.pendingNewAccountKeys = new Set()
   }
 
   _readAccountsState() {
@@ -265,7 +267,51 @@ export class AntigravityAccountManager {
       await mgr.stop().catch(() => {})
     }
     this.managers.clear()
+    this.managerProxyUrls.clear()
     this.pendingLoginPromises.clear()
+    this.pendingNewAccountKeys.clear()
+  }
+
+  _readRecentRefusalFromCliLog(poolKey) {
+    const isIsolated = this.accountMode === "per_account_hub"
+    const appDirName = isIsolated && poolKey !== "default" ? `antigravity-${poolKey}` : "antigravity"
+    const baseHome = isIsolated ? join(this.dataDir, "accounts", poolKey, "home") : homedir()
+    const logPath = join(baseHome, ".gemini", appDirName, "cli.log")
+    if (!existsSync(logPath)) return null
+    try {
+      const st = statSync(logPath)
+      if (Date.now() - st.mtimeMs > 120_000) return null
+      const tailBytes = Math.min(st.size, 8192)
+      if (tailBytes <= 0) return null
+      const buf = Buffer.alloc(tailBytes)
+      const fd = openSync(logPath, "r")
+      try {
+        readSync(fd, buf, 0, tailBytes, st.size - tailBytes)
+      } finally {
+        closeSync(fd)
+      }
+      const text = buf.toString("utf8")
+      const matches = Array.from(text.matchAll(/refusal="([^"]+)"/g))
+      if (matches.length === 0) return null
+      const last = matches[matches.length - 1][1]
+      return last ? last.replace(/\\"/g, '"').trim() : null
+    } catch {
+      return null
+    }
+  }
+
+  async _disposeTemporaryHub(poolKey) {
+    this.pendingLoginPromises.delete(poolKey)
+    this.pendingNewAccountKeys.delete(poolKey)
+    const oldMgr = this.managers.get(poolKey)
+    this.managers.delete(poolKey)
+    this.managerProxyUrls.delete(poolKey)
+    if (this.knownAccounts.delete(poolKey)) {
+      this._writeAccountsState()
+    }
+    if (oldMgr) {
+      await oldMgr.stop().catch(() => {})
+    }
   }
 
   async getStatus(requestedAccountId) {
@@ -383,6 +429,14 @@ export class AntigravityAccountManager {
    * (same exact flow as clicking "Sign In" in VS Code, switched to auth-code mode for headless/remote use).
    */
   async startLogin(requestedAccountId, options = {}) {
+    const keyPreview = this._resolvePoolKey(requestedAccountId)
+    if (
+      this.accountMode === "per_account_hub" &&
+      keyPreview !== "default" &&
+      !this.knownAccounts.has(keyPreview)
+    ) {
+      this.pendingNewAccountKeys.add(keyPreview)
+    }
     const { key, active } = await this.ensureActiveHub(requestedAccountId, options)
 
     // Fire official Login RPC asynchronously (it stays pending while user completes browser OAuth)
@@ -449,8 +503,6 @@ export class AntigravityAccountManager {
       throw new Error("Authorization code is required")
     }
     const { key, active } = await this.ensureActiveHub(requestedAccountId)
-    this.knownAccounts.add(key)
-    this._writeAccountsState()
     const res = await forwardToOriginalHub(active, {
       method: "POST",
       path: RPC_SUBMIT_AUTH_CODE,
@@ -471,13 +523,22 @@ export class AntigravityAccountManager {
       }
     }
     const status = await this.getAuthStatus(key)
-    const effectiveUiMessage = status.uiMessage || loginUiMessage || null
+    const cliRefusal = !status.signedIn ? this._readRecentRefusalFromCliLog(key) : null
+    const effectiveUiMessage = status.uiMessage || loginUiMessage || cliRefusal || null
     if (accepted && !status.signedIn && !retryError) {
       retryError =
         effectiveUiMessage ||
         (status.authMode
           ? `Вход не завершён в agy --hub (статус: ${status.authMode}). Проверьте выбранный прокси/регион.`
           : "Аккаунт не прошёл проверку в Google Antigravity (возможно, регион заблокирован — выберите прокси в окне входа).")
+    }
+    if (status.signedIn === true) {
+      this.pendingNewAccountKeys.delete(key)
+      this.knownAccounts.add(key)
+      this._writeAccountsState()
+    } else if (this.pendingNewAccountKeys.has(key)) {
+      // Clean up failed temporary per-account agy --hub so failed logins never leak orphan processes!
+      await this._disposeTemporaryHub(key)
     }
     return {
       ok: accepted && !retryError && status.signedIn === true,
@@ -492,14 +553,22 @@ export class AntigravityAccountManager {
   }
 
   async cancelLogin(requestedAccountId) {
-    const { key, active } = await this.ensureActiveHub(requestedAccountId)
+    const key = this._resolvePoolKey(requestedAccountId)
     this.pendingLoginPromises.delete(key)
-    await forwardToOriginalHub(active, {
-      method: "POST",
-      path: RPC_CANCEL_LOGIN,
-      body: {},
-      timeoutMs: 5_000,
-    }).catch(() => {})
+    if (this.managers.has(key)) {
+      const active = this.managers.get(key)?.getActive()
+      if (active) {
+        await forwardToOriginalHub(active, {
+          method: "POST",
+          path: RPC_CANCEL_LOGIN,
+          body: {},
+          timeoutMs: 5_000,
+        }).catch(() => {})
+      }
+    }
+    if (this.pendingNewAccountKeys.has(key)) {
+      await this._disposeTemporaryHub(key)
+    }
     return { ok: true, accountId: key }
   }
 

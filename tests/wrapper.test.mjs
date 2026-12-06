@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
@@ -827,6 +827,46 @@ describe("lessgravity-antigravity-fix — VSIX Loader, Re-export, Auto-Update & 
       assert.equal(unaryJson.response.usageMetadata.thoughtsTokenCount, 9)
     } finally {
       await bridge?.close?.()
+      await mgr.stopAll()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("11. Injects AG_LS_PROXY, extracts cli.log refusal text, and disposes orphan hub on failed login", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lg-ag-refusal-"))
+    const mockMarket = createMockMarketplaceFetch([
+      { version: "1.14.0", vsixBuf: makeMockAntigravityVsix("1.14.0", "ok") },
+    ])
+    const mgr = new AntigravityAccountManager({
+      dataDir: dir,
+      accountMode: "per_account_hub",
+      fetchImpl: mockMarket.fetchImpl,
+    })
+    try {
+      await mgr.startLogin("acc_geo_fail", { proxyUrl: "http://127.0.0.1:20106" })
+      const spawned = mgr.managers.get("acc_geo_fail")
+      assert.ok(spawned)
+      assert.equal(spawned.envOverrides.HTTPS_PROXY, "http://127.0.0.1:20106")
+      assert.equal(spawned.envOverrides.AG_LS_PROXY, "http://127.0.0.1:20106")
+
+      // Write a synthetic plans.go refusal line to isolated cli.log
+      const cliLogDir = join(dir, "accounts", "acc_geo_fail", "home", ".gemini", "antigravity-acc_geo_fail")
+      mkdirSync(cliLogDir, { recursive: true })
+      writeFileSync(
+        join(cliLogDir, "cli.log"),
+        'W1207 00:00:00 plans.go:230] refusal="Your current account is not eligible for Antigravity, because it is not currently available in your location."\n',
+        "utf8"
+      )
+      assert.equal(
+        mgr._readRecentRefusalFromCliLog("acc_geo_fail"),
+        "Your current account is not eligible for Antigravity, because it is not currently available in your location."
+      )
+
+      // Cancel login must stop & dispose the temporary per-account hub so no orphan process remains
+      await mgr.cancelLogin("acc_geo_fail")
+      assert.equal(mgr.managers.has("acc_geo_fail"), false)
+      assert.equal(mgr.knownAccounts.has("acc_geo_fail"), false)
+    } finally {
       await mgr.stopAll()
       rmSync(dir, { recursive: true, force: true })
     }
