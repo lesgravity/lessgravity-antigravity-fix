@@ -220,6 +220,7 @@ export class AntigravityAccountManager {
       seedDir: this.managerOptions.seedDir,
       config: {
         ...this.managerOptions.baseConfig,
+        ...(cleanProxy ? { "http.proxy": cleanProxy, "http.proxySupport": "on" } : {}),
         ...(serverArgs.length > 0 ? { "antigravity.serverArgs": serverArgs } : {}),
       },
       log: (lvl, msg) => this.managerOptions.log(lvl, `[${poolKey}] ${msg}`),
@@ -457,21 +458,36 @@ export class AntigravityAccountManager {
       timeoutMs: 20_000,
     })
     const accepted = res.body?.accepted === true
-    const retryError = res.body?.retryError || null
+    let retryError = res.body?.retryError || null
+    let loginUiMessage = null
     if (accepted) {
-      // Wait briefly for pending Login RPC to finalize credential persistence in agy --hub
+      // Wait for pending Login RPC to finish code exchange + loadCodeAssist plan verification
+      // (resolves immediately when Login finishes, typically 1-2s; allows up to 15s over slower proxies).
       const pending = this.pendingLoginPromises.get(key)
       if (pending) {
-        await Promise.race([pending, sleep(3000)])
+        const loginResult = await Promise.race([pending, sleep(15_000)])
         this.pendingLoginPromises.delete(key)
+        loginUiMessage = loginResult?.body?.authResult?.uiMessage || loginResult?.body?.message || null
       }
     }
     const status = await this.getAuthStatus(key)
+    const effectiveUiMessage = status.uiMessage || loginUiMessage || null
+    if (accepted && !status.signedIn && !retryError) {
+      retryError =
+        effectiveUiMessage ||
+        (status.authMode
+          ? `Вход не завершён в agy --hub (статус: ${status.authMode}). Проверьте выбранный прокси/регион.`
+          : "Аккаунт не прошёл проверку в Google Antigravity (возможно, регион заблокирован — выберите прокси в окне входа).")
+    }
     return {
-      ok: accepted && !retryError,
+      ok: accepted && !retryError && status.signedIn === true,
       accepted,
       retryError,
-      status,
+      uiMessage: effectiveUiMessage,
+      status: {
+        ...status,
+        ...(effectiveUiMessage && !status.uiMessage ? { uiMessage: effectiveUiMessage } : {}),
+      },
     }
   }
 
