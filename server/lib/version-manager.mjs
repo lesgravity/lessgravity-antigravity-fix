@@ -32,6 +32,7 @@ export class AntigravityVersionManager {
     this.verifyHub = options.verifyHub !== false
     this.verifyCompatibility = options.verifyCompatibility
     this.seedDir = options.seedDir || null
+    this.preferOfflineOnStart = options.preferOfflineOnStart === true
     this.onNotify = options.onNotify || (() => {})
     this.log = options.log || (() => {})
 
@@ -132,7 +133,15 @@ export class AntigravityVersionManager {
     }
 
     const state = this.store.readState()
-    const catalog = await this._fetchCatalogSafe()
+    const offlineWorking = this.store.getOfflineWorkingVersions()
+    const skipRemoteFetch =
+      this.preferOfflineOnStart &&
+      offlineWorking.length > 0 &&
+      (!this.pinnedVersion || Boolean(this.store.getInstalledExtensionDir(this.pinnedVersion)))
+
+    const catalog = skipRemoteFetch
+      ? { ok: false, versions: [], error: "skipped_offline_fast_start" }
+      : await this._fetchCatalogSafe()
     const byVer = new Map(catalog.versions.map((v) => [v.version, v]))
 
     // Build ordered candidate list: pinned -> marketplace newest..oldest -> offline known-working -> any cached

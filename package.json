@@ -1,6 +1,6 @@
 {
   "name": "lessgravity-antigravity-fix",
-  "version": "1.2.5",
+  "version": "1.2.6",
   "description": "Minimal VSIX loader, JS re-export wrapper, agy --hub ConnectRPC bridge, native auth, and rollback-capable version manager for Google Antigravity in Lessgravity.",
   "license": "MIT",
   "author": "Lessgravity",

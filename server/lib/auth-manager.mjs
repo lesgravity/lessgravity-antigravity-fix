@@ -221,6 +221,9 @@ export class AntigravityAccountManager {
       verifyHub: this.managerOptions.verifyHub,
       verifyCompatibility: this.managerOptions.verifyCompatibility,
       seedDir: this.managerOptions.seedDir,
+      // Per-account hubs share the unpacked VSIX store with the default hub — boot straight from disk (~70ms)
+      // instead of blocking every login on a live VS Code Marketplace query!
+      preferOfflineOnStart: isIsolated && poolKey !== "default",
       config: {
         ...this.managerOptions.baseConfig,
         ...(cleanProxy ? { "http.proxy": cleanProxy, "http.proxySupport": "on" } : {}),
