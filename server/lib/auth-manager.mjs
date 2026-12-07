@@ -39,6 +39,7 @@ function buildProxyEnv(proxyUrl) {
     HTTPS_PROXY: clean,
     ALL_PROXY: clean,
     AG_LS_PROXY: clean,
+    AGY_LLM_GATEWAY_PROXY_URL: clean,
     http_proxy: clean,
     https_proxy: clean,
     all_proxy: clean,

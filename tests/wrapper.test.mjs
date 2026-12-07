@@ -848,6 +848,7 @@ describe("lessgravity-antigravity-fix — VSIX Loader, Re-export, Auto-Update & 
       assert.ok(spawned)
       assert.equal(spawned.envOverrides.HTTPS_PROXY, "http://127.0.0.1:20106")
       assert.equal(spawned.envOverrides.AG_LS_PROXY, "http://127.0.0.1:20106")
+      assert.equal(spawned.envOverrides.AGY_LLM_GATEWAY_PROXY_URL, "http://127.0.0.1:20106")
 
       // Write a synthetic plans.go refusal line to isolated cli.log
       const cliLogDir = join(dir, "accounts", "acc_geo_fail", "home", ".gemini", "antigravity-acc_geo_fail")
