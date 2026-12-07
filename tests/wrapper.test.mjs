@@ -872,4 +872,31 @@ describe("lessgravity-antigravity-fix — VSIX Loader, Re-export, Auto-Update & 
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it("12. Hybrid PKCE OAuth passthrough: hasSignedInHub avoids spawning orphan hubs and allows direct PKCE OAuth coexistence", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lg-ag-hybrid-"))
+    const mockMarket = createMockMarketplaceFetch([
+      { version: "1.14.0", vsixBuf: makeMockAntigravityVsix("1.14.0", "ok") },
+    ])
+    const mgr = new AntigravityAccountManager({
+      dataDir: dir,
+      accountMode: "per_account_hub",
+      fetchImpl: mockMarket.fetchImpl,
+    })
+    try {
+      // Unknown PKCE-managed account must return false immediately without spawning any agy --hub
+      const pkceSignedIn = await mgr.hasSignedInHub("acc_pkce_direct_1")
+      assert.equal(pkceSignedIn, false)
+      assert.equal(mgr.managers.has("acc_pkce_direct_1"), false)
+
+      // Hub-authenticated account returns true
+      await mgr.startLogin("acc_hub_1")
+      const sub = await mgr.submitAuthCode("hub_user_1", "acc_hub_1")
+      assert.equal(sub.ok, true)
+      assert.equal(await mgr.hasSignedInHub("acc_hub_1"), true)
+    } finally {
+      await mgr.stopAll()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

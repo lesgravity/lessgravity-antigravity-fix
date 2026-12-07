@@ -6,6 +6,7 @@ import { startHubBridgeServer } from "./lib/hub-protocol.mjs"
 
 let accountManager = null
 let bridgeServer = null
+let oauthMode = "engine_pkce"
 const bridgeToken = randomBytes(24).toString("hex")
 let signalsBound = false
 let consecutiveIncompatibleResponses = 0
@@ -40,6 +41,7 @@ export default {
   async onStart(ctx) {
     bindShutdownSignals()
     const cfg = (await ctx.settings.get().catch(() => ({}))) || {}
+    oauthMode = cfg.oauthMode === "plugin_hub" ? "plugin_hub" : "engine_pkce"
     const dataDir = ctx.plugin.dataDir || process.cwd()
 
     const notify = (ev) => {
@@ -171,6 +173,16 @@ export default {
       return { status: 200, body: await accountManager.getAuthStatus(accountId, { proxyUrl }) }
     }
     if (req.path === "/auth/login" && req.method === "POST") {
+      if (oauthMode !== "plugin_hub" && body.forcePluginHub !== true) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            delegateToEnginePkce: true,
+            oauthMode,
+          },
+        }
+      }
       return { status: 200, body: await accountManager.startLogin(accountId, { ...body, proxyUrl }) }
     }
     if (req.path === "/auth/submit-code" && req.method === "POST") {
@@ -207,16 +219,26 @@ export default {
 
   provider: {
     /**
-     * Redirects ALL Lessgravity `antigravity` model requests away from direct
-     * `cloudcode-pa.googleapis.com/v1internal` and into our loopback bridge -> unmodified `agy --hub`.
-     * FAIL-CLOSED: never returns null to allow direct cloudcode-pa.googleapis.com fallback!
-     * Strips Lessgravity Authorization/User-Agent headers completely (`replaceHeaders: true`).
+     * Hybrid Antigravity request router:
+     *  - For accounts signed in inside `agy --hub` (`pluginManaged: true` or `hasSignedInHub === true`),
+     *    routes through our loopback bridge -> unmodified `agy --hub` with `replaceHeaders: true`.
+     *  - For accounts authenticated via Lessgravity's 1-click PKCE OAuth (`pluginManaged !== true` with
+     *    a direct `Authorization: Bearer ...` token and no active hub session for that account),
+     *    returns `null` (passthrough) so Engine sends directly via ProxyManager with multi-proxy failover.
      */
     async beforeRequest(reqCtx) {
       if (!bridgeServer || !accountManager) {
         throw new Error(
           "Официальный плагин Antigravity (agy --hub) ещё инициализируется — прямой запрос в обход плагина заблокирован."
         )
+      }
+
+      const hasDirectBearer = Boolean(reqCtx?.headers?.Authorization || reqCtx?.headers?.authorization)
+      if (reqCtx?.pluginManaged === false && hasDirectBearer) {
+        const hubSignedIn = await accountManager.hasSignedInHub(reqCtx?.accountId)
+        if (!hubSignedIn) {
+          return null
+        }
       }
 
       let targetPath = "/v1internal:generateContent"

@@ -1,6 +1,6 @@
 {
   "name": "lessgravity-antigravity-fix",
-  "version": "1.2.6",
+  "version": "1.2.7",
   "description": "Minimal VSIX loader, JS re-export wrapper, agy --hub request bridge, native auth, and rollback-capable version manager for Google Antigravity.",
   "author": "Lessgravity",
   "homepage": "https://github.com/lesgravity/lessgravity-antigravity-fix",
@@ -105,6 +105,18 @@
     ]
   },
   "settingsSchema": [
+    {
+      "key": "oauthMode",
+      "label": "Режим Google OAuth авторизации",
+      "type": "select",
+      "default": "engine_pkce",
+      "description": "1-клик PKCE OAuth (рекомендуется): мгновенный вход без ручного копирования кода, мульти-прокси фейловер и отсутствие ложных региональных сбоев plans.go. agy --hub: вход по auth-коду внутри плагина.",
+      "options": [
+        { "value": "engine_pkce", "label": "1-клик PKCE OAuth с мульти-прокси фейловером (рекомендуется)" },
+        { "value": "plugin_hub", "label": "Внутренний auth-code в agy --hub" }
+      ],
+      "scope": "install"
+    },
     {
       "key": "accountMode",
       "label": "Режим изоляции аккаунтов",

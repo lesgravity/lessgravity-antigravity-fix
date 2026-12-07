@@ -136,6 +136,7 @@ export class AntigravityAccountManager {
     this.knownAccounts = new Set(persisted.accounts.length > 0 ? persisted.accounts : [this.activeAccountId])
     this.managers = new Map() // accountKey -> AntigravityVersionManager
     this.managerProxyUrls = new Map() // accountKey -> string
+    this.signedInCache = new Map() // accountKey -> { signedIn: boolean, checkedAt: number }
     this.pendingLoginPromises = new Map()
     this.pendingNewAccountKeys = new Set()
   }
@@ -272,6 +273,7 @@ export class AntigravityAccountManager {
     }
     this.managers.clear()
     this.managerProxyUrls.clear()
+    this.signedInCache.clear()
     this.pendingLoginPromises.clear()
     this.pendingNewAccountKeys.clear()
   }
@@ -307,6 +309,7 @@ export class AntigravityAccountManager {
   async _disposeTemporaryHub(poolKey) {
     this.pendingLoginPromises.delete(poolKey)
     this.pendingNewAccountKeys.delete(poolKey)
+    this.signedInCache.delete(poolKey)
     const oldMgr = this.managers.get(poolKey)
     this.managers.delete(poolKey)
     this.managerProxyUrls.delete(poolKey)
@@ -367,6 +370,7 @@ export class AntigravityAccountManager {
       }
     }
 
+    this.signedInCache.set(key, { signedIn, checkedAt: Date.now() })
     return {
       ok: authRes.status >= 200 && authRes.status < 300,
       signedIn,
@@ -383,6 +387,35 @@ export class AntigravityAccountManager {
       accountMode: this.accountMode,
       activeAccountId: this.activeAccountId,
       accounts: Array.from(this.knownAccounts),
+    }
+  }
+
+  /**
+   * Fast check for whether `agy --hub` actively holds a valid signed-in session for `requestedAccountId`,
+   * WITHOUT spawning orphan hubs for accounts managed directly via Engine PKCE OAuth.
+   */
+  async hasSignedInHub(requestedAccountId) {
+    const key = this._resolvePoolKey(requestedAccountId)
+    if (
+      this.accountMode === "per_account_hub" &&
+      key !== "default" &&
+      !this.knownAccounts.has(key) &&
+      !this.managers.has(key)
+    ) {
+      return false
+    }
+    const cached = this.signedInCache.get(key)
+    if (cached && Date.now() - cached.checkedAt < 20_000) {
+      return cached.signedIn
+    }
+    if (!this.managers.has(key) && !this.knownAccounts.has(key)) {
+      return false
+    }
+    try {
+      const st = await this.getAuthStatus(key)
+      return st.signedIn === true
+    } catch {
+      return false
     }
   }
 
@@ -526,6 +559,7 @@ export class AntigravityAccountManager {
         loginUiMessage = loginResult?.body?.authResult?.uiMessage || loginResult?.body?.message || null
       }
     }
+    this.signedInCache.delete(key)
     const status = await this.getAuthStatus(key)
     const cliRefusal = !status.signedIn ? this._readRecentRefusalFromCliLog(key) : null
     const effectiveUiMessage = status.uiMessage || loginUiMessage || cliRefusal || null
@@ -588,6 +622,7 @@ export class AntigravityAccountManager {
       body: {},
       timeoutMs: 10_000,
     })
+    this.signedInCache.delete(key)
     const status = await this.getAuthStatus(key)
     return {
       ok: res.status >= 200 && res.status < 300,
