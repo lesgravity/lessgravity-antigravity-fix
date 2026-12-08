@@ -62,6 +62,8 @@ export default {
       dataDir,
       accountMode: cfg.accountMode === "single_hub" ? "single_hub" : "per_account_hub",
       defaultAccountId: typeof cfg.defaultAccountId === "string" ? cfg.defaultAccountId : "default",
+      patchLocalGeoGate: cfg.patchLocalGeoGate !== false,
+      cloudCodeUrl: typeof cfg.cloudCodeUrl === "string" ? cfg.cloudCodeUrl : "",
       appSignature: `lessgravity-${ctx.plugin.version || "1.0"}`,
       pinnedVersion: typeof cfg.pinnedVersion === "string" ? cfg.pinnedVersion : "",
       checkIntervalHours: Number(cfg.checkIntervalHours) || 6,
@@ -164,7 +166,8 @@ export default {
           : undefined
 
     if (req.path === "/status") {
-      return { status: 200, body: await accountManager.getStatus(accountId) }
+      const status = await accountManager.getStatus(accountId)
+      return { status: 200, body: { ...status, geoPatch: accountManager.getGeoPatchStatus() } }
     }
     if (req.path === "/account/sync" && req.method === "GET") {
       return { status: 200, body: await accountManager.syncAccount(accountId, { proxyUrl }) }

@@ -6,6 +6,12 @@ import { join } from "node:path"
 import { describe, it } from "node:test"
 import { deflateRawSync } from "node:zlib"
 import { AntigravityAccountManager } from "../server/lib/auth-manager.mjs"
+import {
+  inspectBinaryPatchStatus,
+  patchAntigravityBinary,
+  syncIsolatedAgyBinaryPatch,
+  unpatchAntigravityBinary,
+} from "../server/lib/binary-patcher.mjs"
 import { forwardToOriginalHub, resolveSafeHubUrl } from "../server/lib/boundary.mjs"
 import { encodeConnectFrame, startHubBridgeServer } from "../server/lib/hub-protocol.mjs"
 import serverPlugin from "../server/index.mjs"
@@ -896,6 +902,65 @@ describe("lessgravity-antigravity-fix — VSIX Loader, Re-export, Auto-Update & 
       assert.equal(await mgr.hasSignedInHub("acc_hub_1"), true)
     } finally {
       await mgr.stopAll()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("13. Reversible same-length local geo-gate binary patch (ineligible -> inexigible, https_proxy -> AG_LS_PROXY) isolates from host binary", () => {
+    const dir = mkdtempSync(join(tmpdir(), "lg-ag-binpatch-"))
+    const hostDir = join(dir, "host-bin")
+    const isoDir = join(dir, "isolated-bin")
+    mkdirSync(hostDir, { recursive: true })
+    mkdirSync(isoDir, { recursive: true })
+
+    try {
+      const exeName = process.platform === "win32" ? "agy.exe" : "agy"
+      const hostBin = join(hostDir, exeName)
+      const originalPayload = Buffer.from(
+        "HEADER\0ineligible\0ineligible_tiers\0ineligibleTiers\0https_proxy\0HTTPS_PROXY\0FOOTER",
+        "ascii"
+      )
+      writeFileSync(hostBin, originalPayload)
+
+      // 1) Refuses to patch outside allowedRootDir (defense in depth!)
+      assert.throws(
+        () => patchAntigravityBinary(hostBin, { allowedRootDir: isoDir }),
+        /Refusing to patch binary outside/
+      )
+
+      // 2) syncIsolatedAgyBinaryPatch copies host binary into isolated dir and patches ONLY isolated copy
+      const synced = syncIsolatedAgyBinaryPatch({
+        isolatedBinDir: isoDir,
+        hostBinDir: hostDir,
+        enabled: true,
+      })
+      assert.equal(synced.status, "patched")
+      assert.equal(synced.eligibilityReplaced, 3)
+      assert.equal(synced.proxyVarReplaced, 1)
+      assert.equal(synced.inspection.eligibilityPatched, true)
+      assert.equal(synced.inspection.proxyVarPatched, true)
+
+      // Host binary remains 100% untouched byte-for-byte!
+      assert.deepEqual(readFileSync(hostBin), originalPayload)
+
+      // Patched isolated binary preserves exact byte length and renames literals
+      const patchedBuf = readFileSync(synced.binPath)
+      assert.equal(patchedBuf.length, originalPayload.length)
+      assert.equal(
+        patchedBuf.toString("ascii"),
+        "HEADER\0inexigible\0inexigible_tiers\0inexigibleTiers\0AG_LS_PROXY\0HTTPS_PROXY\0FOOTER"
+      )
+
+      // 3) Idempotent second call reports already_patched
+      const second = patchAntigravityBinary(synced.binPath, { allowedRootDir: isoDir })
+      assert.equal(second.status, "already_patched")
+
+      // 4) Unpatch restores original bytes 100% identically
+      const reverted = unpatchAntigravityBinary(synced.binPath, { allowedRootDir: isoDir })
+      assert.equal(reverted.status, "restored")
+      assert.deepEqual(readFileSync(synced.binPath), originalPayload)
+      assert.equal(inspectBinaryPatchStatus(synced.binPath).eligibilityPatched, false)
+    } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })

@@ -1,6 +1,11 @@
-import { existsSync, lstatSync, mkdirSync, openSync, closeSync, readSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, openSync, closeSync, readSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
+import {
+  DEFAULT_CLOUD_CODE_URL,
+  inspectBinaryPatchStatus,
+  syncIsolatedAgyBinaryPatch,
+} from "./binary-patcher.mjs"
 import { forwardToOriginalHub } from "./boundary.mjs"
 import { AntigravityVersionManager } from "./version-manager.mjs"
 
@@ -31,10 +36,13 @@ function normalizeProxyUrl(raw) {
   return ""
 }
 
-function buildProxyEnv(proxyUrl) {
+function buildProxyEnv(proxyUrl, cloudCodeUrl = DEFAULT_CLOUD_CODE_URL) {
   const clean = normalizeProxyUrl(proxyUrl)
-  if (!clean) return {}
+  const cleanCloudCode = String(cloudCodeUrl || "").trim()
+  const baseEnv = cleanCloudCode ? { CLOUD_CODE_URL: cleanCloudCode } : {}
+  if (!clean) return baseEnv
   return {
+    ...baseEnv,
     HTTP_PROXY: clean,
     HTTPS_PROXY: clean,
     ALL_PROXY: clean,
@@ -48,28 +56,47 @@ function buildProxyEnv(proxyUrl) {
   }
 }
 
-function prepareIsolatedAccountHome(dataDir, poolKey) {
+function prepareIsolatedAccountHome(dataDir, poolKey, { patchLocalGeoGate = true } = {}) {
   const accountHome = join(dataDir, "accounts", poolKey, "home")
   const geminiDir = join(accountHome, ".gemini")
   mkdirSync(geminiDir, { recursive: true })
   mkdirSync(join(accountHome, ".config"), { recursive: true })
   mkdirSync(join(accountHome, ".local", "share"), { recursive: true })
 
-  // Share the official `agy` binary across isolated account homes without duplicating downloads,
-  // while keeping `$HOME/.gemini/antigravity` auth credentials 100% isolated per account.
+  // Always isolate the plugin's `shared-gemini-bin` inside `dataDir` (never mutate host `~/.gemini/bin`!)
+  // so local geo-gate binary patches apply cleanly to plugin-managed hubs while keeping host IDE untouched.
+  const hostBin = join(homedir(), ".gemini", "bin")
+  const isolatedBin = join(dataDir, "shared-gemini-bin")
+  mkdirSync(isolatedBin, { recursive: true })
+  syncIsolatedAgyBinaryPatch({
+    isolatedBinDir: isolatedBin,
+    hostBinDir: existsSync(hostBin) ? hostBin : null,
+    enabled: patchLocalGeoGate,
+  })
+
   const binLink = join(geminiDir, "bin")
-  if (!existsSync(binLink)) {
-    try {
-      lstatSync(binLink)
-    } catch {
-      const hostBin = join(homedir(), ".gemini", "bin")
-      const sharedBin = existsSync(hostBin) ? hostBin : join(dataDir, "shared-gemini-bin")
-      if (!existsSync(sharedBin)) mkdirSync(sharedBin, { recursive: true })
-      try {
-        symlinkSync(sharedBin, binLink, "dir")
-      } catch {
-        // non-fatal if symlink unsupported
+  let needsLink = true
+  try {
+    const st = lstatSync(binLink)
+    if (st.isSymbolicLink()) {
+      // Repoint legacy symlinks that pointed directly at host `~/.gemini/bin` onto our isolated dir
+      const real = resolve(binLink)
+      if (real === resolve(isolatedBin)) {
+        needsLink = false
+      } else {
+        unlinkSync(binLink)
       }
+    } else {
+      needsLink = false
+    }
+  } catch {
+    needsLink = true
+  }
+  if (needsLink) {
+    try {
+      symlinkSync(isolatedBin, binLink, "dir")
+    } catch {
+      // non-fatal if symlink unsupported
     }
   }
 
@@ -114,6 +141,13 @@ export class AntigravityAccountManager {
     this.sharedVsixStoreDir = join(this.dataDir, "vsix-store")
     this.accountsStatePath = join(this.dataDir, "accounts-state.json")
     this.accountMode = options.accountMode === "single_hub" ? "single_hub" : "per_account_hub"
+    this.patchLocalGeoGate = options.patchLocalGeoGate !== false
+    this.cloudCodeUrl =
+      typeof options.cloudCodeUrl === "string" && options.cloudCodeUrl.trim()
+        ? options.cloudCodeUrl.trim()
+        : DEFAULT_CLOUD_CODE_URL
+    this.isolatedBinDir = join(this.dataDir, "shared-gemini-bin")
+    this.lastGeoPatchResult = null
     this.managerOptions = {
       extensionId: options.extensionId,
       appSignature: options.appSignature || "lessgravity",
@@ -197,8 +231,10 @@ export class AntigravityAccountManager {
     // When Lessgravity provides an account's sing-box proxy URL (`http://127.0.0.1:<port>`),
     // inject `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` + `NO_PROXY=127.0.0.1,localhost,::1` so `agy --hub`
     // routes all outbound Google traffic natively through that account's assigned proxy/country!
-    const homeEnv = isIsolated ? prepareIsolatedAccountHome(this.dataDir, poolKey) : {}
-    const proxyEnv = buildProxyEnv(cleanProxy)
+    const homeEnv = isIsolated
+      ? prepareIsolatedAccountHome(this.dataDir, poolKey, { patchLocalGeoGate: this.patchLocalGeoGate })
+      : {}
+    const proxyEnv = buildProxyEnv(cleanProxy, this.cloudCodeUrl)
     const combinedEnv = { ...homeEnv, ...proxyEnv }
     const envOverrides = Object.keys(combinedEnv).length > 0 ? combinedEnv : null
     const existingArgs = Array.isArray(this.managerOptions.baseConfig["antigravity.serverArgs"])
@@ -257,7 +293,28 @@ export class AntigravityAccountManager {
     }
     const mgr = this._getOrCreateManager(key, requestedProxy || prevProxy)
     const active = mgr.getActive() || (await mgr.start())
+    // Re-check isolated `agy` binary after hub boot (in case the VSIX just downloaded a fresh `agy` binary)
+    try {
+      this.lastGeoPatchResult = syncIsolatedAgyBinaryPatch({
+        isolatedBinDir: this.isolatedBinDir,
+        enabled: this.patchLocalGeoGate,
+      })
+    } catch {
+      // non-fatal
+    }
     return { key, manager: mgr, active }
+  }
+
+  getGeoPatchStatus() {
+    const exeName = process.platform === "win32" ? "agy.exe" : "agy"
+    const binPath = join(this.isolatedBinDir, exeName)
+    return {
+      enabled: this.patchLocalGeoGate,
+      cloudCodeUrl: this.cloudCodeUrl,
+      binPath,
+      lastResult: this.lastGeoPatchResult,
+      inspection: inspectBinaryPatchStatus(binPath),
+    }
   }
 
   async start() {

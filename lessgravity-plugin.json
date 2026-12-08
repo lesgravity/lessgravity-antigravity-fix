@@ -1,6 +1,6 @@
 {
   "name": "lessgravity-antigravity-fix",
-  "version": "1.2.8",
+  "version": "1.2.9",
   "description": "Minimal VSIX loader, JS re-export wrapper, agy --hub request bridge, native auth, and rollback-capable version manager for Google Antigravity.",
   "author": "Lessgravity",
   "homepage": "https://github.com/lesgravity/lessgravity-antigravity-fix",
@@ -127,6 +127,22 @@
         { "value": "per_account_hub", "label": "B: Отдельный изолированный agy --hub на каждый аккаунт" },
         { "value": "single_hub", "label": "A: Один agy --hub (как VS Code)" }
       ],
+      "scope": "install"
+    },
+    {
+      "key": "patchLocalGeoGate",
+      "label": "Программный обход локальной геоблокировки agy (ineligible_tiers)",
+      "type": "boolean",
+      "default": true,
+      "description": "Обратимый патч изолированной копии agy внутри плагина (переименование ineligible -> inexigible и https_proxy -> AG_LS_PROXY, без изменения системных файлов).",
+      "scope": "install"
+    },
+    {
+      "key": "cloudCodeUrl",
+      "label": "Cloud Code Endpoint (CLOUD_CODE_URL)",
+      "type": "string",
+      "default": "https://daily-cloudcode-pa.googleapis.com",
+      "placeholder": "https://daily-cloudcode-pa.googleapis.com",
       "scope": "install"
     },
     {
