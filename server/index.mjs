@@ -235,7 +235,11 @@ export default {
 
       const hasDirectBearer = Boolean(reqCtx?.headers?.Authorization || reqCtx?.headers?.authorization)
       if (reqCtx?.pluginManaged === false && hasDirectBearer) {
-        const hubSignedIn = await accountManager.hasSignedInHub(reqCtx?.accountId)
+        // Fast non-blocking passthrough for Engine PKCE accounts: never block or spawn `agy --hub`
+        // unless this exact account is already actively signed in inside a running hub!
+        const hubSignedIn = accountManager.hasCachedSignedInHub
+          ? accountManager.hasCachedSignedInHub(reqCtx?.accountId)
+          : await accountManager.hasSignedInHub(reqCtx?.accountId)
         if (!hubSignedIn) {
           return null
         }

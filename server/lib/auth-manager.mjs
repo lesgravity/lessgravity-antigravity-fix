@@ -391,6 +391,17 @@ export class AntigravityAccountManager {
   }
 
   /**
+   * Synchronous zero-I/O check for whether `requestedAccountId` already has an active,
+   * signed-in `agy --hub` session (prevents blocking Engine PKCE requests on IPC/hub calls).
+   */
+  hasCachedSignedInHub(requestedAccountId) {
+    const key = this._resolvePoolKey(requestedAccountId)
+    if (!this.managers.has(key)) return false
+    const cached = this.signedInCache.get(key)
+    return Boolean(cached && cached.signedIn === true)
+  }
+
+  /**
    * Fast check for whether `agy --hub` actively holds a valid signed-in session for `requestedAccountId`,
    * WITHOUT spawning orphan hubs for accounts managed directly via Engine PKCE OAuth.
    */
