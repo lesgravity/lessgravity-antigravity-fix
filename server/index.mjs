@@ -125,6 +125,12 @@ export default {
       await ctx.storage.set("status", status).catch(() => {})
       return { ok: true, version: restored.version, status }
     }
+    if (actionId === "reapply_geo_patch") {
+      const res = await accountManager.reapplyGeoPatch(accountId)
+      const status = await accountManager.getStatus(accountId)
+      await ctx.storage.set("status", status).catch(() => {})
+      return { ...res, status }
+    }
     if (actionId === "auth_status") {
       return await accountManager.getAuthStatus(accountId)
     }
@@ -168,6 +174,10 @@ export default {
     if (req.path === "/status") {
       const status = await accountManager.getStatus(accountId)
       return { status: 200, body: { ...status, geoPatch: accountManager.getGeoPatchStatus() } }
+    }
+    if (req.path === "/geo-patch/reapply" && req.method === "POST") {
+      const res = await accountManager.reapplyGeoPatch(accountId)
+      return { status: 200, body: res }
     }
     if (req.path === "/account/sync" && req.method === "GET") {
       return { status: 200, body: await accountManager.syncAccount(accountId, { proxyUrl }) }
@@ -280,6 +290,17 @@ export default {
       if (resCtx.status >= 200 && resCtx.status < 300) {
         consecutiveIncompatibleResponses = 0
         return
+      }
+      if (resCtx.status === 400 || resCtx.status === 403) {
+        // Verify local binary/JS geo-gate patch first (in case agy silently auto-updated on disk)
+        void accountManager
+          .reapplyGeoPatch(resCtx.accountId)
+          .then((patchRes) => {
+            if (patchRes?.restarted) {
+              ctx.warn("Detected unpatched agy binary after HTTP 400/403 — re-patched & restarted hub")
+            }
+          })
+          .catch(() => {})
       }
       if (resCtx.status === 403) {
         consecutiveIncompatibleResponses++

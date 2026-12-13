@@ -1,6 +1,6 @@
 {
   "name": "lessgravity-antigravity-fix",
-  "version": "1.2.9",
+  "version": "1.3.0",
   "description": "Minimal VSIX loader, JS re-export wrapper, agy --hub request bridge, native auth, and rollback-capable version manager for Google Antigravity.",
   "author": "Lessgravity",
   "homepage": "https://github.com/lesgravity/lessgravity-antigravity-fix",
@@ -38,7 +38,13 @@
         "method": "GET",
         "path": "/status",
         "auth": "user",
-        "description": "Active Antigravity VSIX version, account mode, cached working versions, and hub health"
+        "description": "Active Antigravity VSIX version, account mode, cached working versions, live geo-patch status, and hub health"
+      },
+      {
+        "method": "POST",
+        "path": "/geo-patch/reapply",
+        "auth": "user",
+        "description": "Verify and re-apply local agy/extension.js geo-gate patch and restart hub if running unpatched"
       },
       {
         "method": "GET",
@@ -100,6 +106,11 @@
       {
         "id": "rollback",
         "label": "Откатиться на предыдущую рабочую версию",
+        "target": "server"
+      },
+      {
+        "id": "reapply_geo_patch",
+        "label": "Проверить и применить гео-патч agy",
         "target": "server"
       }
     ]

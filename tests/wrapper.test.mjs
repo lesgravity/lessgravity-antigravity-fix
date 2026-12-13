@@ -9,6 +9,7 @@ import { AntigravityAccountManager } from "../server/lib/auth-manager.mjs"
 import {
   inspectBinaryPatchStatus,
   patchAntigravityBinary,
+  syncExtensionJsGeoPatch,
   syncIsolatedAgyBinaryPatch,
   unpatchAntigravityBinary,
 } from "../server/lib/binary-patcher.mjs"
@@ -761,7 +762,7 @@ describe("lessgravity-antigravity-fix — VSIX Loader, Re-export, Auto-Update & 
   it("10. Resolves gemini-4-neon (and effort variants) to exact Model enum, syncs models/quotas via agy --hub & hides manual auth buttons", async () => {
     const manifest = JSON.parse(readFileSync(join(process.cwd(), "lessgravity-plugin.json"), "utf8"))
     const actionIds = (manifest.ui?.actions || []).map((a) => a.id)
-    assert.deepEqual(actionIds, ["check_update", "rollback"])
+    assert.deepEqual(actionIds, ["check_update", "rollback", "reapply_geo_patch"])
 
     const dir = mkdtempSync(join(tmpdir(), "lg-ag-neon-"))
     const mockMarket = createMockMarketplaceFetch([
@@ -960,6 +961,140 @@ describe("lessgravity-antigravity-fix — VSIX Loader, Re-export, Auto-Update & 
       assert.equal(reverted.status, "restored")
       assert.deepEqual(readFileSync(synced.binPath), originalPayload)
       assert.equal(inspectBinaryPatchStatus(synced.binPath).eligibilityPatched, false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("14. Reversible extension.js local eligibility patch & byte-exact backup restore", () => {
+    const dir = mkdtempSync(join(tmpdir(), "lg-ag-extjs-"))
+    const extDir = join(dir, "unpacked", "extension")
+    const distDir = join(extDir, "dist")
+    mkdirSync(distDir, { recursive: true })
+    try {
+      const extPath = join(distDir, "extension.js")
+      const original =
+        'function run(){const t=await foo.UserStatus.getUserStatus();if(!t)return[];const n=(0,bar.parse)(t,baz),{email:e,name:u}=n;return""===e?[]:[e];}'
+      writeFileSync(extPath, original, "utf8")
+
+      const patched = syncExtensionJsGeoPatch({
+        extensionDir: extDir,
+        allowedRootDir: dir,
+        enabled: true,
+      })
+      assert.equal(patched.status, "patched")
+      assert.equal(patched.mutated, true)
+      const afterText = readFileSync(extPath, "utf8")
+      assert.ok(afterText.includes("/*[AG_EXT_PATCHED]*/"))
+      assert.ok(afterText.includes('antigravity-user'))
+
+      // Idempotent second call
+      const second = syncExtensionJsGeoPatch({
+        extensionDir: extDir,
+        allowedRootDir: dir,
+        enabled: true,
+      })
+      assert.equal(second.status, "already_patched")
+      assert.equal(second.mutated, false)
+
+      // Disabling restores exact original bytes from pristine backup
+      const restored = syncExtensionJsGeoPatch({
+        extensionDir: extDir,
+        allowedRootDir: dir,
+        enabled: false,
+      })
+      assert.equal(restored.status, "restored")
+      assert.equal(readFileSync(extPath, "utf8"), original)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("15. Auto-restarts agy --hub when unpatched binary is downloaded on first boot and supports reapplyGeoPatch()", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lg-ag-reapply-"))
+    const dataDir = join(dir, "plugin-data")
+    const seedDir = join(dir, "seed-ext")
+    mkdirSync(seedDir, { recursive: true })
+
+    try {
+      const exeName = process.platform === "win32" ? "agy.exe" : "agy"
+      // Mock extension that simulates official google.google-antigravity downloading `agy` into
+      // `$HOME/.gemini/bin/agy` on first activation and recording whether the binary was patched at boot!
+      const bootLogPath = join(dir, "boot-log.json")
+      writeFileSync(
+        join(seedDir, "package.json"),
+        JSON.stringify({ name: "google-antigravity", version: "1.14.0", main: "./extension.js" })
+      )
+      writeFileSync(
+        join(seedDir, "extension.js"),
+        `const fs = require("node:fs");
+const path = require("node:path");
+const http = require("node:http");
+let server = null;
+module.exports = {
+  async activate() {
+    const binDir = path.join(process.env.HOME, ".gemini", "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const agyPath = path.join(binDir, ${JSON.stringify(exeName)});
+    if (!fs.existsSync(agyPath)) {
+      fs.writeFileSync(agyPath, Buffer.from("BIN\\0ineligible\\0https_proxy\\0END", "ascii"));
+    }
+    const content = fs.readFileSync(agyPath, "ascii");
+    const log = fs.existsSync(${JSON.stringify(bootLogPath)})
+      ? JSON.parse(fs.readFileSync(${JSON.stringify(bootLogPath)}, "utf8"))
+      : [];
+    log.push({ patched: content.includes("inexigible") && !content.includes("ineligible") });
+    fs.writeFileSync(${JSON.stringify(bootLogPath)}, JSON.stringify(log));
+    server = http.createServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/healthz") return res.end(JSON.stringify({ ok: true }));
+      return res.end(JSON.stringify({ authResult: { hasValidAuth: true } }));
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    return { csrfToken: "tok_test", port: server.address().port };
+  },
+  async deactivate() {
+    if (server) {
+      await new Promise((r) => server.close(() => r()));
+      server = null;
+    }
+  },
+};
+`
+      )
+
+      const mgr = new AntigravityAccountManager({
+        dataDir,
+        accountMode: "per_account_hub",
+        patchLocalGeoGate: true,
+        hostBinDir: null,
+        seedDir,
+        fetchImpl: async () => {
+          throw new Error("offline")
+        },
+      })
+      try {
+        await mgr.ensureActiveHub("acc_test")
+        const boots = JSON.parse(readFileSync(bootLogPath, "utf8"))
+        // Boot 1 downloaded unpatched binary -> plugin immediately patched it and restarted -> Boot 2 ran PATCHED!
+        assert.equal(boots.length, 2)
+        assert.equal(boots[0].patched, false)
+        assert.equal(boots[1].patched, true)
+        assert.equal(mgr.getGeoPatchStatus().runningHubPatched, true)
+
+        // Simulate Google overwriting `agy` on disk with an unpatched update -> reapplyGeoPatch detects & restarts!
+        const isoAgy = join(dataDir, "shared-gemini-bin", exeName)
+        writeFileSync(isoAgy, Buffer.from("UPD\0ineligible\0https_proxy\0END", "ascii"))
+        const reapplied = await mgr.reapplyGeoPatch("acc_test")
+        assert.equal(reapplied.patchedNow, true)
+        assert.equal(reapplied.restarted, true)
+        assert.equal(reapplied.runningHubPatched, true)
+        const bootsAfter = JSON.parse(readFileSync(bootLogPath, "utf8"))
+        assert.equal(bootsAfter.length, 3)
+        assert.equal(bootsAfter[2].patched, true)
+      } finally {
+        await mgr.stopAll()
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

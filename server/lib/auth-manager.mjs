@@ -3,7 +3,9 @@ import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import {
   DEFAULT_CLOUD_CODE_URL,
+  getBinaryFingerprint,
   inspectBinaryPatchStatus,
+  syncExtensionJsGeoPatch,
   syncIsolatedAgyBinaryPatch,
 } from "./binary-patcher.mjs"
 import { forwardToOriginalHub } from "./boundary.mjs"
@@ -40,7 +42,21 @@ function buildProxyEnv(proxyUrl, cloudCodeUrl = DEFAULT_CLOUD_CODE_URL) {
   const clean = normalizeProxyUrl(proxyUrl)
   const cleanCloudCode = String(cloudCodeUrl || "").trim()
   const baseEnv = cleanCloudCode ? { CLOUD_CODE_URL: cleanCloudCode } : {}
-  if (!clean) return baseEnv
+  if (!clean) {
+    // Explicitly unset proxy env vars so direct / VPN-free mode never inherits stale proxy vars
+    // (especially `AG_LS_PROXY` which takes precedence inside patched `agy`!).
+    return {
+      ...baseEnv,
+      HTTP_PROXY: undefined,
+      HTTPS_PROXY: undefined,
+      ALL_PROXY: undefined,
+      AG_LS_PROXY: undefined,
+      AGY_LLM_GATEWAY_PROXY_URL: undefined,
+      http_proxy: undefined,
+      https_proxy: undefined,
+      all_proxy: undefined,
+    }
+  }
   return {
     ...baseEnv,
     HTTP_PROXY: clean,
@@ -56,7 +72,7 @@ function buildProxyEnv(proxyUrl, cloudCodeUrl = DEFAULT_CLOUD_CODE_URL) {
   }
 }
 
-function prepareIsolatedAccountHome(dataDir, poolKey, { patchLocalGeoGate = true } = {}) {
+function prepareIsolatedAccountHome(dataDir, poolKey, { patchLocalGeoGate = true, hostBinDir } = {}) {
   const accountHome = join(dataDir, "accounts", poolKey, "home")
   const geminiDir = join(accountHome, ".gemini")
   mkdirSync(geminiDir, { recursive: true })
@@ -65,12 +81,12 @@ function prepareIsolatedAccountHome(dataDir, poolKey, { patchLocalGeoGate = true
 
   // Always isolate the plugin's `shared-gemini-bin` inside `dataDir` (never mutate host `~/.gemini/bin`!)
   // so local geo-gate binary patches apply cleanly to plugin-managed hubs while keeping host IDE untouched.
-  const hostBin = join(homedir(), ".gemini", "bin")
+  const hostBin = hostBinDir === undefined ? join(homedir(), ".gemini", "bin") : hostBinDir
   const isolatedBin = join(dataDir, "shared-gemini-bin")
   mkdirSync(isolatedBin, { recursive: true })
   syncIsolatedAgyBinaryPatch({
     isolatedBinDir: isolatedBin,
-    hostBinDir: existsSync(hostBin) ? hostBin : null,
+    hostBinDir: hostBin && existsSync(hostBin) ? hostBin : null,
     enabled: patchLocalGeoGate,
   })
 
@@ -147,7 +163,15 @@ export class AntigravityAccountManager {
         ? options.cloudCodeUrl.trim()
         : DEFAULT_CLOUD_CODE_URL
     this.isolatedBinDir = join(this.dataDir, "shared-gemini-bin")
+    this.hostBinDir =
+      options.hostBinDir === null
+        ? null
+        : typeof options.hostBinDir === "string"
+          ? options.hostBinDir
+          : join(homedir(), ".gemini", "bin")
     this.lastGeoPatchResult = null
+    this.lastExtJsPatchResult = null
+    this.hubBinaryFingerprints = new Map() // accountKey -> binary fingerprint active when hub booted
     this.managerOptions = {
       extensionId: options.extensionId,
       appSignature: options.appSignature || "lessgravity",
@@ -231,9 +255,13 @@ export class AntigravityAccountManager {
     // When Lessgravity provides an account's sing-box proxy URL (`http://127.0.0.1:<port>`),
     // inject `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` + `NO_PROXY=127.0.0.1,localhost,::1` so `agy --hub`
     // routes all outbound Google traffic natively through that account's assigned proxy/country!
-    const homeEnv = isIsolated
-      ? prepareIsolatedAccountHome(this.dataDir, poolKey, { patchLocalGeoGate: this.patchLocalGeoGate })
-      : {}
+    // Always isolate `~/.gemini/bin` -> plugin `shared-gemini-bin` in BOTH `per_account_hub` and `single_hub`
+    // modes so local geo-gate binary patches (`ineligible -> inexigible`, `https_proxy -> AG_LS_PROXY`)
+    // apply reliably to every plugin-managed hub without EVER modifying host `~/.gemini/bin`!
+    const homeEnv = prepareIsolatedAccountHome(this.dataDir, isIsolated ? poolKey : "default", {
+      patchLocalGeoGate: this.patchLocalGeoGate,
+      hostBinDir: this.hostBinDir,
+    })
     const proxyEnv = buildProxyEnv(cleanProxy, this.cloudCodeUrl)
     const combinedEnv = { ...homeEnv, ...proxyEnv }
     const envOverrides = Object.keys(combinedEnv).length > 0 ? combinedEnv : null
@@ -289,31 +317,164 @@ export class AntigravityAccountManager {
       const oldMgr = this.managers.get(key)
       this.managers.delete(key)
       this.managerProxyUrls.delete(key)
+      this.hubBinaryFingerprints.delete(key)
       await oldMgr?.stop?.().catch(() => {})
     }
     const mgr = this._getOrCreateManager(key, requestedProxy || prevProxy)
-    const active = mgr.getActive() || (await mgr.start())
-    // Re-check isolated `agy` binary after hub boot (in case the VSIX just downloaded a fresh `agy` binary)
-    try {
-      this.lastGeoPatchResult = syncIsolatedAgyBinaryPatch({
-        isolatedBinDir: this.isolatedBinDir,
-        enabled: this.patchLocalGeoGate,
-      })
-    } catch {
-      // non-fatal
+    let active = mgr.getActive()
+
+    // Watchdog: if `agy` on disk was silently updated by Google while the hub was already running,
+    // re-patch it and restart the hub cleanly so the running process NEVER stays unpatched!
+    if (active && this.patchLocalGeoGate) {
+      const currentFp = getBinaryFingerprint(this.isolatedBinDir)
+      const bootedFp = this.hubBinaryFingerprints.get(key)
+      if (bootedFp && currentFp !== "none" && currentFp !== bootedFp) {
+        try {
+          const recheck = syncIsolatedAgyBinaryPatch({
+            isolatedBinDir: this.isolatedBinDir,
+            vsixExtensionDir: active.loaded?.extensionDir || null,
+            enabled: this.patchLocalGeoGate,
+          })
+          this.lastGeoPatchResult = recheck
+          if (recheck.anyMutated) {
+            this.managerOptions.log("info", `[${key}] Re-patched updated agy binary — restarting hub so patch takes effect live`)
+            await mgr.stop().catch(() => {})
+            active = null
+          } else {
+            this.hubBinaryFingerprints.set(key, currentFp)
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+    }
+
+    if (!active) {
+      // Pre-patch any already-unpacked VSIX extension.js before starting the hub
+      try {
+        const cachedWorking = mgr.store?.getOfflineWorkingVersions?.() || []
+        const latestVer = cachedWorking[0] || mgr.store?.listCachedVersions?.()?.[0]
+        const extDir = latestVer ? mgr.store.getInstalledExtensionDir(latestVer) : null
+        if (extDir) {
+          this.lastExtJsPatchResult = syncExtensionJsGeoPatch({
+            extensionDir: extDir,
+            allowedRootDir: this.sharedVsixStoreDir,
+            enabled: this.patchLocalGeoGate,
+          })
+        }
+      } catch {
+        // non-fatal
+      }
+
+      active = await mgr.start()
+
+      // CRITICAL: On fresh installs / VSIX updates, `mgr.start()` downloads `agy` AND spawns `agy --hub`
+      // from the UNPATCHED binary! Immediately check & patch both the binary and extension.js, and if
+      // anything was newly patched on disk, restart the hub ONCE right now so the LIVE process runs patched!
+      try {
+        const extDir = active?.loaded?.extensionDir || null
+        const binRes = syncIsolatedAgyBinaryPatch({
+          isolatedBinDir: this.isolatedBinDir,
+          vsixExtensionDir: extDir,
+          enabled: this.patchLocalGeoGate,
+        })
+        this.lastGeoPatchResult = binRes
+        const jsRes = extDir
+          ? syncExtensionJsGeoPatch({
+              extensionDir: extDir,
+              allowedRootDir: this.sharedVsixStoreDir,
+              enabled: this.patchLocalGeoGate,
+            })
+          : { status: "missing", mutated: false }
+        this.lastExtJsPatchResult = jsRes
+
+        if (binRes.anyMutated || jsRes.mutated) {
+          this.managerOptions.log(
+            "info",
+            `[${key}] Applied local geo-gate patch (bin=${binRes.status}, js=${jsRes.status}) — restarting agy --hub so running process uses patched binary`
+          )
+          await mgr.stop().catch(() => {})
+          active = await mgr.start()
+        }
+        this.hubBinaryFingerprints.set(key, getBinaryFingerprint(this.isolatedBinDir))
+      } catch {
+        // non-fatal
+      }
     }
     return { key, manager: mgr, active }
+  }
+
+  /**
+   * Forces a live verification & re-application of the local geo-gate patch (`ineligible -> inexigible`,
+   * `https_proxy -> AG_LS_PROXY`, plus VSIX `extension.js`), restarting the active hub(s) if the
+   * running process booted before the patch was applied.
+   */
+  async reapplyGeoPatch(requestedAccountId) {
+    const key = this._resolvePoolKey(requestedAccountId)
+    const mgr = this.managers.get(key) || null
+    const extDir = mgr?.getActive?.()?.loaded?.extensionDir || null
+
+    const binRes = syncIsolatedAgyBinaryPatch({
+      isolatedBinDir: this.isolatedBinDir,
+      hostBinDir: this.hostBinDir && existsSync(this.hostBinDir) ? this.hostBinDir : null,
+      vsixExtensionDir: extDir,
+      enabled: this.patchLocalGeoGate,
+      force: true,
+    })
+    this.lastGeoPatchResult = binRes
+
+    const jsRes = extDir
+      ? syncExtensionJsGeoPatch({
+          extensionDir: extDir,
+          allowedRootDir: this.sharedVsixStoreDir,
+          enabled: this.patchLocalGeoGate,
+        })
+      : { status: "not_loaded", mutated: false }
+    this.lastExtJsPatchResult = jsRes
+
+    let restarted = false
+    const currentFp = getBinaryFingerprint(this.isolatedBinDir)
+    const bootedFp = this.hubBinaryFingerprints.get(key)
+    const needsRestart = Boolean(
+      mgr?.getActive?.() && (binRes.anyMutated || jsRes.mutated || (bootedFp && currentFp !== bootedFp))
+    )
+    if (needsRestart && mgr) {
+      await mgr.stop().catch(() => {})
+      await mgr.start()
+      this.hubBinaryFingerprints.set(key, getBinaryFingerprint(this.isolatedBinDir))
+      restarted = true
+    }
+
+    const status = this.getGeoPatchStatus()
+    return {
+      ok: true,
+      patchedNow: Boolean(binRes.anyMutated || jsRes.mutated),
+      restarted,
+      binaryPatched: Boolean(status.inspection?.eligibilityPatched),
+      extensionJsStatus: jsRes.status,
+      ...status,
+    }
   }
 
   getGeoPatchStatus() {
     const exeName = process.platform === "win32" ? "agy.exe" : "agy"
     const binPath = join(this.isolatedBinDir, exeName)
+    const inspection = inspectBinaryPatchStatus(binPath)
+    const currentFp = getBinaryFingerprint(this.isolatedBinDir)
+    const activeBootedFps = Array.from(this.hubBinaryFingerprints.values())
+    const runningHubPatched = Boolean(
+      this.patchLocalGeoGate &&
+        inspection.eligibilityPatched &&
+        (activeBootedFps.length === 0 || activeBootedFps.every((fp) => fp === currentFp))
+    )
     return {
       enabled: this.patchLocalGeoGate,
       cloudCodeUrl: this.cloudCodeUrl,
       binPath,
+      runningHubPatched,
       lastResult: this.lastGeoPatchResult,
-      inspection: inspectBinaryPatchStatus(binPath),
+      lastExtJsResult: this.lastExtJsPatchResult,
+      inspection,
     }
   }
 
@@ -330,6 +491,7 @@ export class AntigravityAccountManager {
     }
     this.managers.clear()
     this.managerProxyUrls.clear()
+    this.hubBinaryFingerprints.clear()
     this.signedInCache.clear()
     this.pendingLoginPromises.clear()
     this.pendingNewAccountKeys.clear()
@@ -338,7 +500,7 @@ export class AntigravityAccountManager {
   _readRecentRefusalFromCliLog(poolKey) {
     const isIsolated = this.accountMode === "per_account_hub"
     const appDirName = isIsolated && poolKey !== "default" ? `antigravity-${poolKey}` : "antigravity"
-    const baseHome = isIsolated ? join(this.dataDir, "accounts", poolKey, "home") : homedir()
+    const baseHome = join(this.dataDir, "accounts", isIsolated ? poolKey : "default", "home")
     const logPath = join(baseHome, ".gemini", appDirName, "cli.log")
     if (!existsSync(logPath)) return null
     try {
