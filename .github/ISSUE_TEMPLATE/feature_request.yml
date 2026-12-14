@@ -1,0 +1,11 @@
+name: Предложить улучшение
+description: Идея по поддержке новых версий VSIX, режимов прокси или возможностей плагина.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Описание предложения
+    validations:
+      required: true

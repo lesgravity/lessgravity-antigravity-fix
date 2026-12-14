@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Сообщить об уязвимости безопасности (Private Advisory)
+    url: https://github.com/lesgravity/lessgravity-antigravity-fix/security/advisories/new
+    about: Приватный канал для сообщений о проблемах безопасности.
+  - name: Основной репозиторий Lessgravity
+    url: https://github.com/lesgravity/Lessgravity/issues
+    about: Вопросы по клиенту Lessgravity.

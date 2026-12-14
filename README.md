@@ -50,7 +50,7 @@ flowchart LR
 
 ### Способ 1: Из GitHub (рекомендуется)
 
-1. Откройте в Lessgravity раздел **Плагины → Импорт**.
+1. Откройте в Lessgravity раздел **Плагины и Харнессы → Lessgravity · Vanilla → Установить плагин**.
 2. Вставьте ссылку на репозиторий и нажмите **Установить**:
 
 ```text
@@ -61,7 +61,7 @@ https://github.com/lesgravity/lessgravity-antigravity-fix
 
 ### Способ 2: Локальная папка (Desktop)
 
-Клонируйте репозиторий и выберите его во вкладке **Плагины → Импорт → Выбрать папку...**:
+Клонируйте репозиторий и выберите его кнопкой **Из папки** в установщике плагинов **Lessgravity · Vanilla**:
 
 ```bash
 git clone https://github.com/lesgravity/lessgravity-antigravity-fix.git
@@ -169,6 +169,8 @@ lessgravity-antigravity-fix/
 ```bash
 npm test
 ```
+
+Подробнее о правилах участия: [CONTRIBUTING.md](./CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) · [Security Policy](https://github.com/lesgravity/.github/blob/main/SECURITY.md).
 
 ---
 

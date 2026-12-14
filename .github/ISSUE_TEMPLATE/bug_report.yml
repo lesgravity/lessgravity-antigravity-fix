@@ -1,0 +1,32 @@
+name: Сообщить об ошибке
+description: Проблема с загрузкой VSIX, agy --hub, авторизацией или запросами моделей в Antigravity Fix.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Не прикладывайте OAuth-токены, refresh-токены и личные данные аккаунта Google.
+
+  - type: input
+    id: versions
+    attributes:
+      label: Версии плагина и Lessgravity Engine
+      placeholder: например, plugin v1.3.0 · engine v2.30 · Docker Linux arm64
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Описание проблемы и шаги воспроизведения
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Логи плагина (без токенов)
+      render: shell
+    validations:
+      required: false
