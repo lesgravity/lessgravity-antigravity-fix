@@ -1,17 +1,21 @@
 <div align="center">
 
+<a href="https://github.com/lesgravity/lessgravity-antigravity-fix">
+  <img src="assets/icon.png" alt="Lessgravity Antigravity Fix" width="112" />
+</a>
+
 # lessgravity-antigravity-fix
 
 **Официальная прослойка Google Antigravity (`google.google-antigravity`) для [Lessgravity](https://github.com/lesgravity/Lessgravity)**
 
 Скачивает официальный VSIX из VS Code Marketplace без модификаций, подключает оригинальный `extension.js` через JS `require()`, поднимает нативный `agy --hub`, проксирует все запросы к моделям и авторизацию через него и поддерживает автоматический оффлайн-откат версий.
 
-[![CI Tests](https://github.com/lesgravity/lessgravity-antigravity-fix/actions/workflows/test.yml/badge.svg)](https://github.com/lesgravity/lessgravity-antigravity-fix/actions/workflows/test.yml)
-[![Release](https://img.shields.io/github/v/release/lesgravity/lessgravity-antigravity-fix?color=7c3aed)](https://github.com/lesgravity/lessgravity-antigravity-fix/releases)
-[![Lessgravity Plugin v2](https://img.shields.io/badge/Lessgravity-Plugin%20Platform%20v2-6d28d9)](https://github.com/lesgravity/Lessgravity)
-[![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-10b981?logo=node.js&logoColor=white)](https://nodejs.org/)
-[![Dependencies](https://img.shields.io/badge/dependencies-0-0ea5e9)](#)
-[![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b.svg)](./LICENSE)
+[![CI Tests](https://img.shields.io/github/actions/workflow/status/lesgravity/lessgravity-antigravity-fix/test.yml?style=flat-square&label=tests&labelColor=0e0e12&color=27272e)](https://github.com/lesgravity/lessgravity-antigravity-fix/actions/workflows/test.yml)
+[![Release](https://img.shields.io/github/v/release/lesgravity/lessgravity-antigravity-fix?style=flat-square&labelColor=0e0e12&color=27272e)](https://github.com/lesgravity/lessgravity-antigravity-fix/releases)
+[![Lessgravity Plugin v2](https://img.shields.io/badge/Lessgravity-Plugin%20Platform%20v2-27272e?style=flat-square&labelColor=0e0e12)](https://github.com/lesgravity/Lessgravity)
+[![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-27272e?style=flat-square&labelColor=0e0e12&logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Dependencies](https://img.shields.io/badge/dependencies-0-27272e?style=flat-square&labelColor=0e0e12)](#)
+[![License: MIT](https://img.shields.io/badge/License-MIT-27272e?style=flat-square&labelColor=0e0e12)](./LICENSE)
 
 </div>
 
