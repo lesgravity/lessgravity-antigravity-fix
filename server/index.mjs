@@ -63,6 +63,7 @@ export default {
       accountMode: cfg.accountMode === "single_hub" ? "single_hub" : "per_account_hub",
       defaultAccountId: typeof cfg.defaultAccountId === "string" ? cfg.defaultAccountId : "default",
       patchLocalGeoGate: cfg.patchLocalGeoGate !== false,
+      enableSmartDnsProxy: cfg.patchLocalGeoGate !== false && cfg.enableSmartDnsProxy !== false,
       cloudCodeUrl: typeof cfg.cloudCodeUrl === "string" ? cfg.cloudCodeUrl : "",
       appSignature: `lessgravity-${ctx.plugin.version || "1.0"}`,
       pinnedVersion: typeof cfg.pinnedVersion === "string" ? cfg.pinnedVersion : "",
@@ -176,6 +177,7 @@ export default {
       return { status: 200, body: { ...status, geoPatch: accountManager.getGeoPatchStatus() } }
     }
     if (req.path === "/geo-patch/reapply" && req.method === "POST") {
+      accountManager.invalidateSmartDnsCaches?.()
       const res = await accountManager.reapplyGeoPatch(accountId)
       return { status: 200, body: res }
     }
@@ -292,7 +294,8 @@ export default {
         return
       }
       if (resCtx.status === 400 || resCtx.status === 403) {
-        // Verify local binary/JS geo-gate patch first (in case agy silently auto-updated on disk)
+        // Invalidate cached Smart-DNS IP and verify local binary/JS geo-gate patch (in case agy auto-updated on disk)
+        accountManager.invalidateSmartDnsCaches?.()
         void accountManager
           .reapplyGeoPatch(resCtx.accountId)
           .then((patchRes) => {

@@ -1099,4 +1099,95 @@ module.exports = {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it("16. SmartDnsConnectProxy intercepts gate hosts via substituted IPv4 (chaining upstream proxy) and injects loopback AG_LS_PROXY", async () => {
+    const { SmartDnsConnectProxy } = await import("../server/lib/smart-dns-proxy.mjs")
+    const httpMod = await import("node:http")
+    const netMod = await import("node:net")
+
+    // Fake upstream HTTP CONNECT proxy that records every CONNECT target and echoes a banner
+    const seenTargets = []
+    const upstreamServer = netMod.createServer((sock) => {
+      let buf = Buffer.alloc(0)
+      sock.on("data", (chunk) => {
+        buf = Buffer.concat([buf, chunk])
+        const idx = buf.indexOf("\r\n\r\n")
+        if (idx === -1) return
+        const firstLine = buf.subarray(0, idx).toString("latin1").split("\r\n")[0] || ""
+        const target = firstLine.split(" ")[1] || ""
+        seenTargets.push(target)
+        sock.write("HTTP/1.1 200 Connection Established\r\n\r\nHELLO_TUNNEL")
+        sock.end()
+      })
+    })
+    await new Promise((r) => upstreamServer.listen(0, "127.0.0.1", r))
+    const upstreamPort = upstreamServer.address().port
+
+    const smartProxy = new SmartDnsConnectProxy({
+      upstreamProxyUrl: `http://127.0.0.1:${upstreamPort}`,
+      resolveGateIp: async (host) => (host === "daily-cloudcode-pa.googleapis.com" ? "31.58.216.201" : null),
+    })
+
+    try {
+      const proxyUrl = await smartProxy.start()
+      const proxyPort = Number(new URL(proxyUrl).port)
+      assert.ok(proxyPort > 0)
+
+      const connectAndRead = (target) =>
+        new Promise((resolve, reject) => {
+          const req = httpMod.request({
+            host: "127.0.0.1",
+            port: proxyPort,
+            method: "CONNECT",
+            path: target,
+          })
+          req.on("connect", (res, sock, head) => {
+            assert.equal(res.statusCode, 200)
+            const chunks = [head]
+            sock.on("data", (c) => chunks.push(c))
+            sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")))
+          })
+          req.on("error", reject)
+          req.end()
+        })
+
+      // 1) Gate host MUST be rewritten to substituted Smart-DNS IPv4 over upstream proxy (zero MITM)
+      const gateOut = await connectAndRead("daily-cloudcode-pa.googleapis.com:443")
+      assert.equal(gateOut, "HELLO_TUNNEL")
+      assert.equal(seenTargets[0], "31.58.216.201:443")
+
+      // 2) Non-gate host (OAuth) MUST pass through untouched
+      const authOut = await connectAndRead("oauth2.googleapis.com:443")
+      assert.equal(authOut, "HELLO_TUNNEL")
+      assert.equal(seenTargets[1], "oauth2.googleapis.com:443")
+
+      // 3) AntigravityAccountManager with enableSmartDnsProxy injects loopback AG_LS_PROXY while preserving HTTPS_PROXY
+      const dir = mkdtempSync(join(tmpdir(), "lg-ag-smartdns-mgr-"))
+      const mockMarket = createMockMarketplaceFetch([
+        { version: "1.14.0", vsixBuf: makeMockAntigravityVsix("1.14.0", "ok") },
+      ])
+      const mgr = new AntigravityAccountManager({
+        dataDir: dir,
+        accountMode: "per_account_hub",
+        patchLocalGeoGate: true,
+        enableSmartDnsProxy: true,
+        smartDnsResolveOverride: async () => "31.58.216.201",
+        fetchImpl: mockMarket.fetchImpl,
+      })
+      try {
+        await mgr.ensureActiveHub("acc_smart", { proxyUrl: `http://127.0.0.1:${upstreamPort}` })
+        const spawned = mgr.managers.get("acc_smart")
+        assert.ok(spawned)
+        assert.equal(spawned.envOverrides.HTTPS_PROXY, `http://127.0.0.1:${upstreamPort}`)
+        assert.ok(spawned.envOverrides.AG_LS_PROXY.startsWith("http://127.0.0.1:"))
+        assert.notEqual(spawned.envOverrides.AG_LS_PROXY, `http://127.0.0.1:${upstreamPort}`)
+      } finally {
+        await mgr.stopAll()
+        rmSync(dir, { recursive: true, force: true })
+      }
+    } finally {
+      await smartProxy.close()
+      await new Promise((r) => upstreamServer.close(() => r()))
+    }
+  })
 })

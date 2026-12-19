@@ -9,6 +9,7 @@ import {
   syncIsolatedAgyBinaryPatch,
 } from "./binary-patcher.mjs"
 import { forwardToOriginalHub } from "./boundary.mjs"
+import { SmartDnsConnectProxy } from "./smart-dns-proxy.mjs"
 import { AntigravityVersionManager } from "./version-manager.mjs"
 
 const RPC_GET_AUTH_STATUS = "/exa.language_server_pb.LanguageServerService/GetAuthStatus"
@@ -38,11 +39,12 @@ function normalizeProxyUrl(raw) {
   return ""
 }
 
-function buildProxyEnv(proxyUrl, cloudCodeUrl = DEFAULT_CLOUD_CODE_URL) {
+function buildProxyEnv(proxyUrl, cloudCodeUrl = DEFAULT_CLOUD_CODE_URL, agLsProxyUrl = "") {
   const clean = normalizeProxyUrl(proxyUrl)
+  const cleanAgLs = normalizeProxyUrl(agLsProxyUrl) || clean
   const cleanCloudCode = String(cloudCodeUrl || "").trim()
   const baseEnv = cleanCloudCode ? { CLOUD_CODE_URL: cleanCloudCode } : {}
-  if (!clean) {
+  if (!clean && !cleanAgLs) {
     // Explicitly unset proxy env vars so direct / VPN-free mode never inherits stale proxy vars
     // (especially `AG_LS_PROXY` which takes precedence inside patched `agy`!).
     return {
@@ -57,13 +59,28 @@ function buildProxyEnv(proxyUrl, cloudCodeUrl = DEFAULT_CLOUD_CODE_URL) {
       all_proxy: undefined,
     }
   }
+  if (!clean && cleanAgLs) {
+    return {
+      ...baseEnv,
+      HTTP_PROXY: undefined,
+      HTTPS_PROXY: undefined,
+      ALL_PROXY: undefined,
+      http_proxy: undefined,
+      https_proxy: undefined,
+      all_proxy: undefined,
+      AG_LS_PROXY: cleanAgLs,
+      AGY_LLM_GATEWAY_PROXY_URL: cleanAgLs,
+      NO_PROXY: "127.0.0.1,localhost,::1",
+      no_proxy: "127.0.0.1,localhost,::1",
+    }
+  }
   return {
     ...baseEnv,
     HTTP_PROXY: clean,
     HTTPS_PROXY: clean,
     ALL_PROXY: clean,
-    AG_LS_PROXY: clean,
-    AGY_LLM_GATEWAY_PROXY_URL: clean,
+    AG_LS_PROXY: cleanAgLs,
+    AGY_LLM_GATEWAY_PROXY_URL: cleanAgLs,
     http_proxy: clean,
     https_proxy: clean,
     all_proxy: clean,
@@ -158,6 +175,11 @@ export class AntigravityAccountManager {
     this.accountsStatePath = join(this.dataDir, "accounts-state.json")
     this.accountMode = options.accountMode === "single_hub" ? "single_hub" : "per_account_hub"
     this.patchLocalGeoGate = options.patchLocalGeoGate !== false
+    this.enableSmartDnsProxy = options.enableSmartDnsProxy === true && this.patchLocalGeoGate
+    this.smartDnsResolveOverride = typeof options.smartDnsResolveOverride === "function" ? options.smartDnsResolveOverride : null
+    this.binaryWatchdogIntervalMs = Number(options.binaryWatchdogIntervalMs) || 60_000
+    this.binaryWatchdogTimer = null
+    this.smartDnsProxies = new Map() // accountKey -> SmartDnsConnectProxy
     this.cloudCodeUrl =
       typeof options.cloudCodeUrl === "string" && options.cloudCodeUrl.trim()
         ? options.cloudCodeUrl.trim()
@@ -240,7 +262,7 @@ export class AntigravityAccountManager {
     return sanitizeAccountId(requestedAccountId || this.activeAccountId)
   }
 
-  _getOrCreateManager(poolKey, proxyUrl = "") {
+  _getOrCreateManager(poolKey, proxyUrl = "", agLsProxyUrl = "") {
     const cleanProxy = normalizeProxyUrl(proxyUrl)
     const existing = this.managers.get(poolKey)
     if (existing) return existing
@@ -262,7 +284,7 @@ export class AntigravityAccountManager {
       patchLocalGeoGate: this.patchLocalGeoGate,
       hostBinDir: this.hostBinDir,
     })
-    const proxyEnv = buildProxyEnv(cleanProxy, this.cloudCodeUrl)
+    const proxyEnv = buildProxyEnv(cleanProxy, this.cloudCodeUrl, agLsProxyUrl)
     const combinedEnv = { ...homeEnv, ...proxyEnv }
     const envOverrides = Object.keys(combinedEnv).length > 0 ? combinedEnv : null
     const existingArgs = Array.isArray(this.managerOptions.baseConfig["antigravity.serverArgs"])
@@ -308,6 +330,76 @@ export class AntigravityAccountManager {
     return this._getOrCreateManager(key, proxyUrl)
   }
 
+  async _ensureSmartDnsProxy(poolKey, upstreamProxyUrl) {
+    if (!this.enableSmartDnsProxy) return ""
+    const cleanUpstream = normalizeProxyUrl(upstreamProxyUrl)
+    const existing = this.smartDnsProxies.get(poolKey)
+    if (existing && existing.upstreamProxyUrl === cleanUpstream && existing.proxyUrl) {
+      return existing.proxyUrl
+    }
+    if (existing) {
+      this.smartDnsProxies.delete(poolKey)
+      await existing.close().catch(() => {})
+    }
+    const proxy = new SmartDnsConnectProxy({
+      upstreamProxyUrl: cleanUpstream,
+      resolveGateIp: this.smartDnsResolveOverride,
+    })
+    const url = await proxy.start()
+    this.smartDnsProxies.set(poolKey, proxy)
+    return url
+  }
+
+  invalidateSmartDnsCaches() {
+    for (const proxy of this.smartDnsProxies.values()) {
+      proxy.invalidateCache()
+    }
+  }
+
+  _startBinaryWatchdog() {
+    if (this.binaryWatchdogTimer || !this.patchLocalGeoGate || this.binaryWatchdogIntervalMs <= 0) return
+    this.binaryWatchdogTimer = setInterval(() => {
+      if (!this.patchLocalGeoGate) return
+      const currentFp = getBinaryFingerprint(this.isolatedBinDir)
+      if (currentFp === "none") return
+      const needsSync = Array.from(this.hubBinaryFingerprints.values()).some((fp) => fp && fp !== currentFp)
+      if (!needsSync && this.hubBinaryFingerprints.size > 0) return
+      try {
+        const res = syncIsolatedAgyBinaryPatch({
+          isolatedBinDir: this.isolatedBinDir,
+          enabled: this.patchLocalGeoGate,
+        })
+        this.lastGeoPatchResult = res
+        if (res.anyMutated) {
+          const nextFp = getBinaryFingerprint(this.isolatedBinDir)
+          this.managerOptions.log("info", `[watchdog] Auto-patched newly updated agy binary on disk (${res.status}) — restarting active hubs`)
+          for (const [k, mgr] of this.managers.entries()) {
+            if (!mgr.getActive()) continue
+            mgr
+              .stop()
+              .then(() => mgr.start())
+              .then(() => {
+                this.hubBinaryFingerprints.set(k, nextFp)
+              })
+              .catch(() => {})
+          }
+        }
+      } catch {
+        // non-fatal watchdog tick
+      }
+    }, this.binaryWatchdogIntervalMs)
+    if (typeof this.binaryWatchdogTimer.unref === "function") {
+      this.binaryWatchdogTimer.unref()
+    }
+  }
+
+  _stopBinaryWatchdog() {
+    if (this.binaryWatchdogTimer) {
+      clearInterval(this.binaryWatchdogTimer)
+      this.binaryWatchdogTimer = null
+    }
+  }
+
   async ensureActiveHub(requestedAccountId, options = {}) {
     const key = this._resolvePoolKey(requestedAccountId)
     const requestedProxy = normalizeProxyUrl(options?.proxyUrl)
@@ -320,7 +412,9 @@ export class AntigravityAccountManager {
       this.hubBinaryFingerprints.delete(key)
       await oldMgr?.stop?.().catch(() => {})
     }
-    const mgr = this._getOrCreateManager(key, requestedProxy || prevProxy)
+    const effectiveUpstream = requestedProxy || prevProxy
+    const agLsProxyUrl = await this._ensureSmartDnsProxy(key, effectiveUpstream).catch(() => "")
+    const mgr = this._getOrCreateManager(key, effectiveUpstream, agLsProxyUrl)
     let active = mgr.getActive()
 
     // Watchdog: if `agy` on disk was silently updated by Google while the hub was already running,
@@ -481,14 +575,20 @@ export class AntigravityAccountManager {
   async start() {
     const { manager, active } = await this.ensureActiveHub(this.activeAccountId)
     manager.startAutoUpdateLoop()
+    this._startBinaryWatchdog()
     this._writeAccountsState()
     return active
   }
 
   async stopAll() {
+    this._stopBinaryWatchdog()
     for (const mgr of this.managers.values()) {
       await mgr.stop().catch(() => {})
     }
+    for (const proxy of this.smartDnsProxies.values()) {
+      await proxy.close().catch(() => {})
+    }
+    this.smartDnsProxies.clear()
     this.managers.clear()
     this.managerProxyUrls.clear()
     this.hubBinaryFingerprints.clear()
@@ -532,8 +632,13 @@ export class AntigravityAccountManager {
     const oldMgr = this.managers.get(poolKey)
     this.managers.delete(poolKey)
     this.managerProxyUrls.delete(poolKey)
+    const oldProxy = this.smartDnsProxies.get(poolKey)
+    this.smartDnsProxies.delete(poolKey)
     if (this.knownAccounts.delete(poolKey)) {
       this._writeAccountsState()
+    }
+    if (oldProxy) {
+      await oldProxy.close().catch(() => {})
     }
     if (oldMgr) {
       await oldMgr.stop().catch(() => {})
