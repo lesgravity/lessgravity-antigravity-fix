@@ -24,9 +24,12 @@ export const GATE_HOSTS = new Set([
 
 const DNS_AI_HOST = "dns.dns-ai.ru"
 const DNS_AI_PATH = "/dns-query"
+const MALW_DOH_HOST = "dns.malw.link"
+const MALW_DOH_PATH = "/dns-query"
 const DNS_AI_ENDPOINTS_URL = "https://github.com/confeden/DNS-AI/raw/refs/heads/main/endpoints.json"
 const DNS_AI_BUILTIN_V4 = ["45.15.184.29", "46.29.165.153"]
 const CACHE_TTL_MS = 10 * 60 * 1000
+const WARM_REFRESH_MS = 10 * 60 * 1000
 
 const GOOGLE_REF_BLOCKS_16 = new Set([
   (142 << 8) | 250,
@@ -125,17 +128,17 @@ export function parseDnsWireARecords(buf) {
   return ips
 }
 
-function queryDohH2(resolverIp, domain, timeoutMs = 2200) {
+function queryDohH2(resolverHost, resolverIpOrHost, dohPath, domain, timeoutMs = 2200) {
   return new Promise((resolve, reject) => {
     const wire = buildDnsWireQuery(domain, Math.floor(Math.random() * 0xfffe) + 1)
     const b64 = wire.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
     let settled = false
-    const client = http2.connect(`https://${DNS_AI_HOST}`, {
+    const client = http2.connect(`https://${resolverHost}`, {
       createConnection: () =>
         tls.connect({
-          host: resolverIp,
+          host: resolverIpOrHost,
           port: 443,
-          servername: DNS_AI_HOST,
+          servername: resolverHost,
           ALPNProtocols: ["h2"],
         }),
     })
@@ -151,11 +154,11 @@ function queryDohH2(resolverIp, domain, timeoutMs = 2200) {
       if (err) reject(err)
       else resolve(ips || [])
     }
-    const timer = setTimeout(() => finish(new Error(`DoH timeout ${resolverIp}`)), timeoutMs)
+    const timer = setTimeout(() => finish(new Error(`DoH timeout ${resolverIpOrHost}`)), timeoutMs)
     client.once("error", (err) => finish(err))
     const req = client.request({
       ":method": "GET",
-      ":path": `${DNS_AI_PATH}?dns=${b64}`,
+      ":path": `${dohPath}?dns=${b64}`,
       accept: "application/dns-message",
     })
     const chunks = []
@@ -279,9 +282,15 @@ export class SmartDnsConnectProxy {
     this.gateCache = new Map() // host -> { ip, expiresAt }
     this.refusedIps = new Map() // ip -> untilMs
     this.nextFeedRefreshAt = 0
+    this.warmTimer = null
     this.server = null
     this.port = 0
     this.proxyUrl = ""
+  }
+
+  async warmGateHosts() {
+    void this._refreshDnsAiAddrs()
+    await Promise.allSettled(Array.from(GATE_HOSTS, (host) => this.resolveGateIp(host).catch(() => null)))
   }
 
   invalidateCache(refusedIp = null) {
@@ -326,13 +335,30 @@ export class SmartDnsConnectProxy {
     }
 
     void this._refreshDnsAiAddrs()
-    try {
-      const ips = await Promise.any(this.dnsAiAddrs.slice(0, 3).map((ip) => queryDohH2(ip, hostLower, 2200)))
-      const usable = ips.filter((ip) => {
+    const filterUsable = (ips) =>
+      ips.filter((ip) => {
         if (!isPublicIpv4(ip) || isGoogleAuthoritativeIpv4(ip)) return false
         const refusedUntil = this.refusedIps.get(ip) || 0
         return refusedUntil <= Date.now()
       })
+
+    try {
+      // Prefer dns.dns-ai.ru (primary), racing dns.malw.link in parallel as secondary fallback
+      const primaryPromise = Promise.any(
+        this.dnsAiAddrs.slice(0, 3).map((ip) =>
+          queryDohH2(DNS_AI_HOST, ip, DNS_AI_PATH, hostLower, 2200).then((ips) => {
+            const ok = filterUsable(ips)
+            if (ok.length === 0) throw new Error("No usable dns-ai.ru substituted IP")
+            return ok
+          })
+        )
+      )
+      const fallbackPromise = queryDohH2(MALW_DOH_HOST, MALW_DOH_HOST, MALW_DOH_PATH, hostLower, 2400).then((ips) => {
+        const ok = filterUsable(ips)
+        if (ok.length === 0) throw new Error("No usable malw.link substituted IP")
+        return ok
+      })
+      const usable = await primaryPromise.catch(() => fallbackPromise)
       if (usable.length > 0) {
         this.gateCache.set(hostLower, { ip: usable[0], expiresAt: Date.now() + CACHE_TTL_MS })
         return usable[0]
@@ -354,13 +380,13 @@ export class SmartDnsConnectProxy {
       if (smartIp) {
         if (upstreamIsHttp) {
           try {
-            return await openViaHttpProxy(this.upstreamProxyUrl, smartIp, 443, 6000)
+            return await openViaHttpProxy(this.upstreamProxyUrl, smartIp, 443, 3500)
           } catch {
             // Proxy couldn't reach Smart-DNS IP -> fall through to direct Smart-DNS splice
           }
         }
         try {
-          return await openDirectTcp(smartIp, 443, 5500)
+          return await openDirectTcp(smartIp, 443, 4500)
         } catch {
           this.invalidateCache(smartIp)
         }
@@ -434,10 +460,21 @@ export class SmartDnsConnectProxy {
     this.server = server
     this.port = typeof addr === "object" && addr ? addr.port : 0
     this.proxyUrl = `http://127.0.0.1:${this.port}`
+    if (!this.resolveGateIpOverride) {
+      void this.warmGateHosts()
+      this.warmTimer = setInterval(() => {
+        void this.warmGateHosts()
+      }, WARM_REFRESH_MS)
+      this.warmTimer.unref?.()
+    }
     return this.proxyUrl
   }
 
   async close() {
+    if (this.warmTimer) {
+      clearInterval(this.warmTimer)
+      this.warmTimer = null
+    }
     const srv = this.server
     this.server = null
     this.port = 0
