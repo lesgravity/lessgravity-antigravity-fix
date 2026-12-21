@@ -84,18 +84,23 @@ export default {
         return active
       },
     })
-    ctx.info(`Antigravity loopback bridge listening on ${bridgeServer.baseUrl} (mode=${accountManager.accountMode})`)
+    ctx.info(`Antigravity loopback bridge listening on ${bridgeServer.baseUrl} (mode=${accountManager.accountMode}, oauthMode=${oauthMode})`)
 
-    // Boot VSIX + official agy --hub asynchronously so initial download never hits worker init timeout
-    accountManager
-      .start()
-      .then(async () => {
-        const status = await accountManager?.getStatus()
-        if (status) await ctx.storage.set("status", status)
-      })
-      .catch((err) => {
-        ctx.error(`Antigravity VSIX boot failed: ${err instanceof Error ? err.message : String(err)}`)
-      })
+    // Memory optimization (RPi4 4GB): only auto-boot the heavy (~145MB) `agy --hub` process on startup when
+    // `oauthMode === "plugin_hub"`. In default `engine_pkce` mode, stay at ~0MB overhead and boot lazily on demand!
+    if (oauthMode === "plugin_hub") {
+      accountManager
+        .start()
+        .then(async () => {
+          const status = await accountManager?.getStatus()
+          if (status) await ctx.storage.set("status", status)
+        })
+        .catch((err) => {
+          ctx.error(`Antigravity VSIX boot failed: ${err instanceof Error ? err.message : String(err)}`)
+        })
+    } else {
+      ctx.info("Antigravity plugin running in lazy engine_pkce mode (agy --hub deferred until plugin_hub login)")
+    }
   },
 
   async onStop() {
