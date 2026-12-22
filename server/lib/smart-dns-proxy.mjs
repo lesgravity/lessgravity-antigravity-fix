@@ -24,6 +24,8 @@ export const GATE_HOSTS = new Set([
 
 const DNS_AI_HOST = "dns.dns-ai.ru"
 const DNS_AI_PATH = "/dns-query"
+const GEOHIDE_DOH_HOST = "dns.geohide.ru"
+const GEOHIDE_DOH_PATH = "/dns-query"
 const MALW_DOH_HOST = "dns.malw.link"
 const MALW_DOH_PATH = "/dns-query"
 const DNS_AI_ENDPOINTS_URL = "https://github.com/confeden/DNS-AI/raw/refs/heads/main/endpoints.json"
@@ -342,9 +344,39 @@ export class SmartDnsConnectProxy {
         return refusedUntil <= Date.now()
       })
 
+  const probeFirstLiveIp = async (ips) => {
+    if (ips.length <= 1) return ips[0] || null
     try {
-      // Prefer dns.dns-ai.ru (primary), racing dns.malw.link in parallel as secondary fallback
-      const primaryPromise = Promise.any(
+      return await Promise.any(
+        ips.slice(0, 6).map(
+          (ip) =>
+            new Promise((resolve, reject) => {
+              const sock = net.connect({ host: ip, port: 443 })
+              const timer = setTimeout(() => {
+                sock.destroy()
+                reject(new Error("probe timeout"))
+              }, 2000)
+              sock.once("connect", () => {
+                clearTimeout(timer)
+                sock.destroy()
+                resolve(ip)
+              })
+              sock.once("error", (e) => {
+                clearTimeout(timer)
+                sock.destroy()
+                reject(e)
+              })
+            })
+        )
+      )
+    } catch {
+      return ips[0] || null
+    }
+  }
+
+  try {
+      // Race dns.dns-ai.ru, dns.geohide.ru, and dns.malw.link in parallel and pick the first reachable IPv4!
+      const dnsAiPromise = Promise.any(
         this.dnsAiAddrs.slice(0, 3).map((ip) =>
           queryDohH2(DNS_AI_HOST, ip, DNS_AI_PATH, hostLower, 2200).then((ips) => {
             const ok = filterUsable(ips)
@@ -353,15 +385,23 @@ export class SmartDnsConnectProxy {
           })
         )
       )
-      const fallbackPromise = queryDohH2(MALW_DOH_HOST, MALW_DOH_HOST, MALW_DOH_PATH, hostLower, 2400).then((ips) => {
+      const geohidePromise = queryDohH2(GEOHIDE_DOH_HOST, GEOHIDE_DOH_HOST, GEOHIDE_DOH_PATH, hostLower, 2600).then(
+        (ips) => {
+          const ok = filterUsable(ips)
+          if (ok.length === 0) throw new Error("No usable geohide.ru substituted IP")
+          return ok
+        }
+      )
+      const malwPromise = queryDohH2(MALW_DOH_HOST, MALW_DOH_HOST, MALW_DOH_PATH, hostLower, 2400).then((ips) => {
         const ok = filterUsable(ips)
         if (ok.length === 0) throw new Error("No usable malw.link substituted IP")
         return ok
       })
-      const usable = await primaryPromise.catch(() => fallbackPromise)
-      if (usable.length > 0) {
-        this.gateCache.set(hostLower, { ip: usable[0], expiresAt: Date.now() + CACHE_TTL_MS })
-        return usable[0]
+      const usable = await Promise.any([dnsAiPromise, geohidePromise, malwPromise])
+      const liveIp = await probeFirstLiveIp(usable)
+      if (liveIp) {
+        this.gateCache.set(hostLower, { ip: liveIp, expiresAt: Date.now() + CACHE_TTL_MS })
+        return liveIp
       }
     } catch {
       // fall back to upstream / direct
