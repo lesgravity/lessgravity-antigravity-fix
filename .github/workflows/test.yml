@@ -1,4 +1,4 @@
-name: Test lessgravity-antigravity-fix
+name: Test antigravity-fix
 
 on:
   push:

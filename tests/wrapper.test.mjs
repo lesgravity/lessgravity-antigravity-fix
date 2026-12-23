@@ -373,7 +373,7 @@ function createMockMarketplaceFetch(versionDefs) {
   }
 }
 
-describe("lessgravity-antigravity-fix — VSIX Loader, Re-export, Auto-Update & Offline Rollback", () => {
+describe("antigravity-fix — VSIX Loader, Re-export, Auto-Update & Offline Rollback", () => {
   it("1. Extracts VSIX archives purely in Node and rejects Zip-Slip traversal", () => {
     const dir = mkdtempSync(join(tmpdir(), "lg-ag-zip-"))
     try {

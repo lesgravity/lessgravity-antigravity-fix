@@ -1,16 +1,16 @@
 {
-  "name": "lessgravity-antigravity-fix",
-  "version": "1.3.3",
-  "description": "Minimal VSIX loader, JS re-export wrapper, agy --hub ConnectRPC bridge, native auth, and rollback-capable version manager for Google Antigravity in Lessgravity.",
+  "name": "antigravity-fix",
+  "version": "1.4.0",
+  "description": "Required Lessgravity plugin: routes every Google Antigravity request, login and quota call through the official agy client, with auto-updated VSIX and offline rollback.",
   "license": "MIT",
   "author": "Lessgravity",
-  "homepage": "https://github.com/lesgravity/lessgravity-antigravity-fix#readme",
+  "homepage": "https://github.com/lesgravity/antigravity-fix#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/lesgravity/lessgravity-antigravity-fix.git"
+    "url": "https://github.com/lesgravity/antigravity-fix.git"
   },
   "bugs": {
-    "url": "https://github.com/lesgravity/lessgravity-antigravity-fix/issues"
+    "url": "https://github.com/lesgravity/antigravity-fix/issues"
   },
   "keywords": [
     "lessgravity",

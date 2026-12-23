@@ -33,7 +33,7 @@
 О случаях некорректного поведения можно сообщить через каналы организации **lesgravity** на GitHub:
 
 - для конфиденциальных обращений (включая утечку приватных данных или вопросы безопасности) используйте **Private Vulnerability Reporting** в разделе **Security → Advisories → Report a vulnerability**;
-- для публичных вопросов по модерации откройте обращение в репозитории [lesgravity/lessgravity-antigravity-fix](https://github.com/lesgravity/lessgravity-antigravity-fix/issues).
+- для публичных вопросов по модерации откройте обращение в репозитории [lesgravity/antigravity-fix](https://github.com/lesgravity/antigravity-fix/issues).
 
 Все обращения рассматриваются конфиденциально и справедливо.
 

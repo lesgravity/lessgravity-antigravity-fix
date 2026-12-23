@@ -1,10 +1,13 @@
 {
-  "name": "lessgravity-antigravity-fix",
-  "version": "1.3.3",
-  "description": "Minimal VSIX loader, JS re-export wrapper, agy --hub request bridge, native auth, and rollback-capable version manager for Google Antigravity.",
+  "name": "antigravity-fix",
+  "version": "1.4.0",
+  "description": "Обязательный плагин для работы с Google Antigravity: все запросы, вход и квоты идут через официальный клиент agy (как в оригинальном Antigravity), с автообновлением VSIX и откатом. Без него работа с аккаунтами Antigravity небезопасна.",
+  "required": true,
+  "riskWarning": "antigravity-fix — обязательный плагин безопасности для Google Antigravity. Если его отключить или удалить, запросы перестанут идти через официальный клиент agy: вход, квоты и обход региональных ограничений перестанут работать корректно, а аккаунты Antigravity окажутся под риском блокировки со стороны Google. Отключайте только если вы совсем не используете Antigravity.",
+  "icon": "assets/icon.png",
   "author": "Lessgravity",
-  "homepage": "https://github.com/lesgravity/lessgravity-antigravity-fix",
-  "repository": "https://github.com/lesgravity/lessgravity-antigravity-fix",
+  "homepage": "https://github.com/lesgravity/antigravity-fix",
+  "repository": "https://github.com/lesgravity/antigravity-fix",
   "keywords": [
     "lessgravity-plugin",
     "antigravity",

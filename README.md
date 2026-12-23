@@ -1,23 +1,39 @@
 <div align="center">
 
-<a href="https://github.com/lesgravity/lessgravity-antigravity-fix">
-  <img src="assets/icon.png" alt="Lessgravity Antigravity Fix" width="112" />
+<a href="https://github.com/lesgravity/antigravity-fix">
+  <img src="assets/icon.png" alt="antigravity-fix" width="112" />
 </a>
 
-# lessgravity-antigravity-fix
+# antigravity-fix
 
-**Официальная прослойка Google Antigravity (`google.google-antigravity`) для [Lessgravity](https://github.com/lesgravity/Lessgravity)**
+**Обязательный плагин Lessgravity для работы с Google Antigravity**
 
-Скачивает официальный VSIX из VS Code Marketplace без модификаций, подключает оригинальный `extension.js` через JS `require()`, поднимает нативный `agy --hub`, проксирует все запросы к моделям и авторизацию через него и поддерживает автоматический оффлайн-откат версий.
+Прогоняет **все** запросы к моделям Antigravity, вход в аккаунты и проверку квот через официальный клиент `agy` — так же, как это делает оригинальный Antigravity. Официальный VSIX скачивается из VS Code Marketplace без модификаций, а плагин сам обновляет его и умеет откатываться на последнюю рабочую версию.
 
-[![CI Tests](https://img.shields.io/github/actions/workflow/status/lesgravity/lessgravity-antigravity-fix/test.yml?style=flat-square&label=tests&labelColor=0e0e12&color=27272e)](https://github.com/lesgravity/lessgravity-antigravity-fix/actions/workflows/test.yml)
-[![Release](https://img.shields.io/github/v/release/lesgravity/lessgravity-antigravity-fix?style=flat-square&labelColor=0e0e12&color=27272e)](https://github.com/lesgravity/lessgravity-antigravity-fix/releases)
+[![CI Tests](https://img.shields.io/github/actions/workflow/status/lesgravity/antigravity-fix/test.yml?style=flat-square&label=tests&labelColor=0e0e12&color=27272e)](https://github.com/lesgravity/antigravity-fix/actions/workflows/test.yml)
+[![Release](https://img.shields.io/github/v/release/lesgravity/antigravity-fix?style=flat-square&labelColor=0e0e12&color=27272e)](https://github.com/lesgravity/antigravity-fix/releases)
 [![Lessgravity Plugin v2](https://img.shields.io/badge/Lessgravity-Plugin%20Platform%20v2-27272e?style=flat-square&labelColor=0e0e12)](https://github.com/lesgravity/Lessgravity)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-27272e?style=flat-square&labelColor=0e0e12&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-27272e?style=flat-square&labelColor=0e0e12)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-27272e?style=flat-square&labelColor=0e0e12)](./LICENSE)
 
 </div>
+
+---
+
+## Зачем он нужен
+
+Antigravity рассчитан на работу через официальный клиент Google. Если отправлять запросы напрямую из стороннего приложения, получаются сразу три проблемы:
+
+1. **Риск блокировки аккаунтов.** Запросы выглядят не так, как у настоящего клиента (TLS-отпечаток, заголовки, порядок вызовов), и Google может пометить или заблокировать аккаунт.
+2. **Региональные ограничения.** Локальная проверка доступности (`ineligible_tiers`) отклоняет аккаунты ещё до запроса. Плагин аккуратно и обратимо обходит её в своей изолированной копии `agy`, не трогая системные файлы.
+3. **Ломающиеся обновления.** Google регулярно меняет протокол. Плагин тянет свежий официальный VSIX, проверяет, что он запускается, и при поломке откатывается на последнюю рабочую версию.
+
+Поэтому плагин **обязательный**: Lessgravity устанавливает его автоматически при первом запуске движка, а при попытке отключить или удалить показывает предупреждение.
+
+> [!WARNING]
+> **Не отключайте и не удаляйте этот плагин, если вы используете Google Antigravity.**
+> Без него запросы идут не через официальный клиент: вход, квоты и обход региональных ограничений перестают работать корректно, а аккаунты оказываются под риском блокировки. Отключение возможно только после явного подтверждения.
 
 ---
 
@@ -50,25 +66,19 @@ flowchart LR
 
 ---
 
-## Быстрая установка в Lessgravity
+## Установка
 
-### Способ 1: Из GitHub (рекомендуется)
+**Ничего устанавливать вручную не нужно.** Движок Lessgravity при запуске сам ставит `antigravity-fix` как глобальный плагин сервера и обновляет его в фоне. Если у вас был старый плагин `lessgravity-antigravity-fix`, он автоматически переносится сюда вместе с настройками.
 
-1. Откройте в Lessgravity раздел **Плагины и Харнессы → Lessgravity · Vanilla → Установить плагин**.
-2. Вставьте ссылку на репозиторий и нажмите **Установить**:
+Достаточно открыть **Аккаунты → Добавить аккаунт → Google Antigravity** и войти в Google-аккаунты — вход, модели и квоты пройдут через `agy --hub`.
 
-```text
-https://github.com/lesgravity/lessgravity-antigravity-fix
-```
+Ручная установка (если плагин был удалён):
 
-3. В разделе **Аккаунты → Добавить аккаунт → Google Antigravity** войдите в нужные Google-аккаунты — Lessgravity автоматически проведёт вход, синхронизацию моделей/квот и все запросы в чат через официальный `agy --hub`.
-
-### Способ 2: Локальная папка (Desktop)
-
-Клонируйте репозиторий и выберите его кнопкой **Из папки** в установщике плагинов **Lessgravity · Vanilla**:
+1. Откройте **Плагины → Установить плагин** и вставьте `https://github.com/lesgravity/antigravity-fix`.
+2. Либо клонируйте репозиторий и выберите папку кнопкой **Из папки** (Desktop):
 
 ```bash
-git clone https://github.com/lesgravity/lessgravity-antigravity-fix.git
+git clone https://github.com/lesgravity/antigravity-fix.git
 ```
 
 ---
@@ -124,7 +134,7 @@ git clone https://github.com/lesgravity/lessgravity-antigravity-fix.git
 Плагин можно подключать напрямую как Node.js-модуль (Node 22+, 0 зависимостей):
 
 ```js
-import { activate, deactivate } from "lessgravity-antigravity-fix"
+import { activate, deactivate } from "antigravity-fix"
 
 const api = await activate()
 console.log("agy --hub port:", api.port, "csrf:", Boolean(api.csrfToken))
@@ -146,7 +156,7 @@ await deactivate()
 ## Структура репозитория
 
 ```text
-lessgravity-antigravity-fix/
+antigravity-fix/
 ├── lessgravity-plugin.json      # Манифест Lessgravity Plugin Platform v2
 ├── package.json                 # Точки входа ESM / CJS (0 зависимостей)
 ├── .github/workflows/test.yml   # CI-прогон тестов на Node 22
