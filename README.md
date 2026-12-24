@@ -6,9 +6,14 @@
 
 # antigravity-fix
 
-**Обязательный плагин Lessgravity для работы с Google Antigravity**
+<p align="center">
+  <a href="./README.md"><img src="https://img.shields.io/badge/Language-English-7C3AED?style=for-the-badge" alt="English" /></a>
+  <a href="./README.ru.md"><img src="https://img.shields.io/badge/Язык-Русский-1F2937?style=for-the-badge" alt="Русский" /></a>
+</p>
 
-Прогоняет **все** запросы к моделям Antigravity, вход в аккаунты и проверку квот через официальный клиент `agy` — так же, как это делает оригинальный Antigravity. Официальный VSIX скачивается из VS Code Marketplace без модификаций, а плагин сам обновляет его и умеет откатываться на последнюю рабочую версию.
+**Required Lessgravity plugin for Google Antigravity**
+
+Routes **all** Antigravity model requests, account sign-ins, and quota checks through the official `agy` client — exactly the way the original Antigravity does. The official VSIX is downloaded unmodified from the VS Code Marketplace, kept up to date automatically, and rolled back to the last known working version if an upstream release breaks.
 
 [![CI Tests](https://img.shields.io/github/actions/workflow/status/lesgravity/antigravity-fix/test.yml?style=flat-square&label=tests&labelColor=0e0e12&color=27272e)](https://github.com/lesgravity/antigravity-fix/actions/workflows/test.yml)
 [![Release](https://img.shields.io/github/v/release/lesgravity/antigravity-fix?style=flat-square&labelColor=0e0e12&color=27272e)](https://github.com/lesgravity/antigravity-fix/releases)
@@ -21,38 +26,38 @@
 
 ---
 
-## Зачем он нужен
+## Why It Exists
 
-Antigravity рассчитан на работу через официальный клиент Google. Если отправлять запросы напрямую из стороннего приложения, получаются сразу три проблемы:
+Google Antigravity is designed to be accessed through Google's official client. Sending requests directly from a third-party app introduces three major problems:
 
-1. **Риск блокировки аккаунтов.** Запросы выглядят не так, как у настоящего клиента (TLS-отпечаток, заголовки, порядок вызовов), и Google может пометить или заблокировать аккаунт.
-2. **Региональные ограничения.** Локальная проверка доступности (`ineligible_tiers`) отклоняет аккаунты ещё до запроса. Плагин аккуратно и обратимо обходит её в своей изолированной копии `agy`, не трогая системные файлы.
-3. **Ломающиеся обновления.** Google регулярно меняет протокол. Плагин тянет свежий официальный VSIX, проверяет, что он запускается, и при поломке откатывается на последнюю рабочую версию.
+1. **Account ban risk.** Direct requests differ from the official client (TLS fingerprint, headers, call sequence), which can cause Google to flag or suspend your account.
+2. **Regional restrictions.** Local eligibility checks (`ineligible_tiers`) reject accounts before a request even leaves the machine. The plugin cleanly and reversibly bypasses this check inside its own isolated copy of `agy` without touching system files.
+3. **Breaking protocol updates.** Google frequently updates the upstream protocol. The plugin fetches the latest official VSIX, verifies that it boots and passes health checks, and rolls back to the last confirmed working version if anything breaks.
 
-Поэтому плагин **обязательный**: Lessgravity устанавливает его автоматически при первом запуске движка, а при попытке отключить или удалить показывает предупреждение.
+That is why this plugin is **required**: Lessgravity installs it automatically on first Engine startup and displays a warning before allowing it to be disabled or removed.
 
 > [!WARNING]
-> **Не отключайте и не удаляйте этот плагин, если вы используете Google Antigravity.**
-> Без него запросы идут не через официальный клиент: вход, квоты и обход региональных ограничений перестают работать корректно, а аккаунты оказываются под риском блокировки. Отключение возможно только после явного подтверждения.
+> **Do not disable or remove this plugin if you use Google Antigravity.**
+> Without it, requests bypass the official client: sign-in, quota tracking, and regional restriction handling stop working reliably, and your Google accounts are placed at risk of suspension. Disabling the plugin requires explicit confirmation.
 
 ---
 
-## Возможности
+## Features
 
-- **Ноль форков и патчей оригинала** — официальный `.vsix` распаковывается как есть в `versions/<ver>/unpacked/extension/` и исполняется оригинальным JS-кодом без единой правки.
-- **Прямой ре-экспорт API** — [`server/lib/wrapper.mjs`](./server/lib/wrapper.mjs) и [`server/lib/wrapper.cjs`](./server/lib/wrapper.cjs) ре-экспортируют `activate(context)` и `deactivate()` оригинального расширения (`{ csrfToken, get port() }`).
-- **Все запросы к моделям через `agy --hub` (fail-closed)** — локальный loopback-мост (`127.0.0.1:0`) перехватывает запросы Lessgravity к `cloudcode-pa.googleapis.com/v1internal:*` через `provider.beforeRequest` (`replaceHeaders: true`, полностью сбрасывая `Authorization` и `User-Agent` Lessgravity; при неготовности `agy --hub` прямой запрос блокируется, а не уходит напрямую в Google):
-  - Автоматически резолвит ID моделей (включая `gemini-4-neon`, `gemini-4-neon-high`, `claude-*`) в точный protobuf-enum `.exa.codeium_common_pb.Model` через `GetCascadeModelConfigData` и точные уровни `GET_MODEL_RESPONSE_THINKING_LEVEL_*`;
-  - `StreamModelResponse` (`application/connect+json`, 5-байтное фреймирование `deltaText` / `deltaThinking`) для потоковых текстовых ответов;
-  - `GetModelResponse` для запросов с инструментами (`toolCalls`, `thinkingSignature`, `ModelUsageStats`) и unary-вызовов.
-- **Прозрачное управление аккаунтами через стандартный UI «Аккаунты» Lessgravity** — при активном плагине Lessgravity автоматически делегирует в `agy --hub` вход (`Login` / `SwitchLoginToAuthCode` / `SubmitLoginAuthCode`), обновление моделей и квот (`GetLoadCodeAssist`, `GetAvailableModels`, `RetrieveUserQuotaSummary`) и удаление/выход (`AuthLogout`). Никаких дублирующих кнопок входа в настройках плагина и никаких прямых запросов Lessgravity к `cloudcode-pa.googleapis.com`.
-- **Два режима смены аккаунтов (A / B)** — переключение в настройках плагина без потери сессии.
-- **Автообновление и оффлайн-откат** — регулярная проверка Marketplace, health-проба (`activate()` → `/healthz` + `GetAuthStatus`), перебор более ранних версий при поломке и кэш подтверждённых рабочих версий в `state.json` для мгновенного оффлайн-отката.
-- **Headless-совместимость (Linux Docker / macOS / Node 22+)** — встроенный минимальный `vscode`-shim (`server/lib/vscode-shim.mjs`) без единой внешней npm-зависимости.
+- **Zero forks or patches to upstream code** — the official `.vsix` is unpacked verbatim into `versions/<ver>/unpacked/extension/` and executed using its unmodified JavaScript bundle.
+- **Direct API re-export** — [`server/lib/wrapper.mjs`](./server/lib/wrapper.mjs) and [`server/lib/wrapper.cjs`](./server/lib/wrapper.cjs) re-export `activate(context)` and `deactivate()` from the original extension (`{ csrfToken, get port() }`).
+- **All model requests via `agy --hub` (fail-closed)** — a local loopback bridge (`127.0.0.1:0`) intercepts Lessgravity requests to `cloudcode-pa.googleapis.com/v1internal:*` via `provider.beforeRequest` (`replaceHeaders: true`, completely stripping Lessgravity's `Authorization` and `User-Agent` headers; if `agy --hub` is not ready, direct traffic is blocked rather than leaked straight to Google):
+  - Automatically resolves model IDs (including `gemini-4-neon`, `gemini-4-neon-high`, `claude-*`) to the exact `.exa.codeium_common_pb.Model` protobuf enum via `GetCascadeModelConfigData` and exact `GET_MODEL_RESPONSE_THINKING_LEVEL_*` levels;
+  - `StreamModelResponse` (`application/connect+json`, 5-byte framing with `deltaText` / `deltaThinking`) for streaming text responses;
+  - `GetModelResponse` for tool-calling requests (`toolCalls`, `thinkingSignature`, `ModelUsageStats`) and unary calls.
+- **Seamless account management in Lessgravity's native Accounts UI** — while the plugin is active, Lessgravity automatically delegates sign-in (`Login` / `SwitchLoginToAuthCode` / `SubmitLoginAuthCode`), model & quota sync (`GetLoadCodeAssist`, `GetAvailableModels`, `RetrieveUserQuotaSummary`), and sign-out/removal (`AuthLogout`) to `agy --hub`. No duplicate login buttons in plugin settings and zero direct Lessgravity requests to `cloudcode-pa.googleapis.com`.
+- **Two account-switching modes (A / B)** — switchable in plugin settings without losing sessions.
+- **Auto-updates & offline rollback** — periodic VS Code Marketplace checks, live health probes (`activate()` → `/healthz` + `GetAuthStatus`), automatic fallback across older versions when a release breaks, and a disk cache of verified working versions in `state.json` for instant offline rollback.
+- **Headless-ready (Linux Docker / macOS / Node 22+)** — includes a minimal built-in `vscode` shim (`server/lib/vscode-shim.mjs`) with zero external npm dependencies.
 
 ---
 
-## Архитектура
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -66,16 +71,16 @@ flowchart LR
 
 ---
 
-## Установка
+## Installation
 
-**Ничего устанавливать вручную не нужно.** Движок Lessgravity при запуске сам ставит `antigravity-fix` как глобальный плагин сервера и обновляет его в фоне. Если у вас был старый плагин `lessgravity-antigravity-fix`, он автоматически переносится сюда вместе с настройками.
+**No manual installation is needed.** Lessgravity Engine automatically installs `antigravity-fix` as a global server plugin on startup and updates it in the background. If you previously had the legacy `lessgravity-antigravity-fix` plugin, it is automatically migrated along with its settings.
 
-Достаточно открыть **Аккаунты → Добавить аккаунт → Google Antigravity** и войти в Google-аккаунты — вход, модели и квоты пройдут через `agy --hub`.
+Simply open **Accounts → Add Account → Google Antigravity** and sign in with your Google accounts — authentication, model lists, and quotas will route through `agy --hub`.
 
-Ручная установка (если плагин был удалён):
+Manual installation (if the plugin was removed):
 
-1. Откройте **Плагины → Установить плагин** и вставьте `https://github.com/lesgravity/antigravity-fix`.
-2. Либо клонируйте репозиторий и выберите папку кнопкой **Из папки** (Desktop):
+1. Open **Plugins → Install Plugin** and paste `https://github.com/lesgravity/antigravity-fix`.
+2. Or clone the repository and select the folder via **From Folder** (Desktop):
 
 ```bash
 git clone https://github.com/lesgravity/antigravity-fix.git
@@ -83,55 +88,55 @@ git clone https://github.com/lesgravity/antigravity-fix.git
 
 ---
 
-## Режимы смены аккаунтов (`accountMode`)
+## Account Switching Modes (`accountMode`)
 
-| Режим | Значение | Как работает | Соответствие VS Code |
+| Mode | Value | How It Works | VS Code Parity |
 | :--- | :--- | :--- | :--- |
-| **B (по умолчанию)** | `per_account_hub` | Отдельный процесс `agy --hub`, изолированный `HOME` и `--app_data_dir=antigravity-<accountId>` на каждый аккаунт из раздела «Аккаунты» (общий бинарь `agy` и VSIX-кэш). | Полная изоляция нескольких аккаунтов одновременно |
-| **A (один хаб)** | `single_hub` | Один процесс `agy --hub`. Смена аккаунта выполняется через `AuthLogout` → `Login`. | **Полностью идентично VS Code** |
+| **B (Default)** | `per_account_hub` | Dedicated `agy --hub` process, isolated `HOME`, and `--app_data_dir=antigravity-<accountId>` per account in Accounts (sharing the `agy` binary and VSIX cache). | Full simultaneous isolation across multiple accounts |
+| **A (Single Hub)** | `single_hub` | Single `agy --hub` process. Account switching runs `AuthLogout` → `Login`. | **100% identical to VS Code** |
 
 ---
 
-## Настройки плагина (`settingsSchema`)
+## Plugin Settings (`settingsSchema`)
 
-| Ключ | Тип | По умолчанию | Описание |
+| Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `accountMode` | `select` | `per_account_hub` | Режим изоляции аккаунтов: `per_account_hub` (B) или `single_hub` (A). |
-| `pinnedVersion` | `string` | `""` | Зафиксировать конкретную версию VSIX (например `1.14.0`); пусто = автообновление. |
-| `checkIntervalHours` | `number` | `6` | Интервал фоновой проверки обновлений в VS Code Marketplace (`1–168` ч). |
-| `maxCachedWorking` | `number` | `5` | Сколько подтверждённых рабочих версий хранить на диске для оффлайн-отката (`1–20`). |
-| `channel` | `select` | `production` | Канал релизов Antigravity: `production` или `dogfood`. |
+| `accountMode` | `select` | `per_account_hub` | Account isolation mode: `per_account_hub` (B) or `single_hub` (A). |
+| `pinnedVersion` | `string` | `""` | Pin a specific VSIX version (e.g. `1.14.0`); leave empty for automatic updates. |
+| `checkIntervalHours` | `number` | `6` | Background VS Code Marketplace update check interval (`1–168` hours). |
+| `maxCachedWorking` | `number` | `5` | Number of verified working versions kept on disk for offline rollback (`1–20`). |
+| `channel` | `select` | `production` | Antigravity release channel: `production` or `dogfood`. |
 
 ---
 
-## HTTP-маршруты и UI-действия
+## HTTP Routes & UI Actions
 
-### HTTP-маршруты плагина (`/api/plugins/ext/<pluginId>/*` и `/api/providers/antigravity/auth/*`)
+### Plugin HTTP Routes (`/api/plugins/ext/<pluginId>/*` and `/api/providers/antigravity/auth/*`)
 
-| Метод | Путь | Авторизация | Назначение |
+| Method | Path | Auth | Purpose |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/status` | `user` | Активная версия VSIX, режим аккаунтов, кэш рабочих версий и состояние `agy --hub` |
-| `GET` | `/account/sync` | `user` | Полная синхронизация аккаунта (`GetAuthStatus`, `GetUserStatus`, `GetLoadCodeAssist`, `GetAvailableModels`, `RetrieveUserQuotaSummary`, `GetCascadeModelConfigData`) |
-| `GET` | `/auth/status` | `user` | Нативный статус входа (`GetAuthStatus` + `GetUserStatus`) |
-| `POST` | `/auth/login` | `user` | Запуск официального Google OAuth-входа внутри `agy --hub` |
-| `POST` | `/auth/submit-code` | `user` | Завершение входа по OAuth-коду / URL |
-| `POST` | `/auth/cancel` | `user` | Отмена активной попытки входа |
-| `POST` | `/auth/logout` | `user` | Выход из аккаунта (`AuthLogout`) |
-| `POST` | `/auth/switch-account` | `user` | Смена аккаунта согласно выбранному `accountMode` (A / B) |
-| `ALL` | `/hub/*` | `user` | Безопасный проброс на loopback-порт оригинального `agy --hub` |
+| `GET` | `/status` | `user` | Active VSIX version, account mode, working version cache, and `agy --hub` status |
+| `GET` | `/account/sync` | `user` | Full account sync (`GetAuthStatus`, `GetUserStatus`, `GetLoadCodeAssist`, `GetAvailableModels`, `RetrieveUserQuotaSummary`, `GetCascadeModelConfigData`) |
+| `GET` | `/auth/status` | `user` | Native sign-in status (`GetAuthStatus` + `GetUserStatus`) |
+| `POST` | `/auth/login` | `user` | Start official Google OAuth sign-in inside `agy --hub` |
+| `POST` | `/auth/submit-code` | `user` | Complete sign-in with an OAuth authorization code / redirect URL |
+| `POST` | `/auth/cancel` | `user` | Cancel an in-progress sign-in attempt |
+| `POST` | `/auth/logout` | `user` | Sign out of the account (`AuthLogout`) |
+| `POST` | `/auth/switch-account` | `user` | Switch accounts according to the configured `accountMode` (A / B) |
+| `ALL` | `/hub/*` | `user` | Safe loopback proxy to the original `agy --hub` port |
 
-### UI-кнопки в карточке настроек плагина
+### UI Actions in the Plugin Settings Card
 
-- **Проверить обновление VSIX** (`check_update`)
-- **Откатиться на предыдущую рабочую версию** (`rollback`)
+- **Check for VSIX Update** (`check_update`)
+- **Roll Back to Previous Working Version** (`rollback`)
 
-*(Вход, выход, список аккаунтов и обновление квот управляются напрямую через основной интерфейс «Аккаунты» Lessgravity.)*
+*(Account sign-in, sign-out, account listing, and quota refreshes are managed directly in Lessgravity's main **Accounts** view.)*
 
 ---
 
-## Программное использование (ESM / CJS)
+## Programmatic Usage (ESM / CJS)
 
-Плагин можно подключать напрямую как Node.js-модуль (Node 22+, 0 зависимостей):
+You can also import the plugin directly as a zero-dependency Node.js module (Node 22+):
 
 ```js
 import { activate, deactivate } from "antigravity-fix"
@@ -144,50 +149,50 @@ await deactivate()
 
 ---
 
-## Безопасность
+## Security
 
-- **Zip-Slip защита** при распаковке VSIX (pure-Node ZIP-парсер проверяет нормализованные пути).
-- **Строгая loopback-изоляция** (`127.0.0.1` only): мост принимает запросы только с loopback и защищён одноразовым токеном `X-Lessgravity-Bridge-Token`; SSRF на внешние хосты невозможен.
-- **Сброс заголовков Lessgravity** (`replaceHeaders: true`): внешние токены/User-Agent не протекают в `agy --hub`, все исходящие запросы к Google подписываются исключительно официальным бинарём `agy`.
-- **Атомарная сериализация обновлений**: обновление, проверка и откат сериализуются мьютексом, исключая гонки при переключении версий.
+- **Zip-Slip protection** during VSIX extraction (pure-Node ZIP parser validates normalized entry paths).
+- **Strict loopback isolation** (`127.0.0.1` only): the bridge accepts loopback traffic exclusively and requires a one-time `X-Lessgravity-Bridge-Token`; SSRF to external hosts is impossible.
+- **Lessgravity header stripping** (`replaceHeaders: true`): external tokens and User-Agent strings never leak into `agy --hub`; all outbound traffic to Google is signed solely by the official `agy` binary.
+- **Serialized atomic updates**: checks, upgrades, and rollbacks are serialized with a mutex to prevent race conditions during version switches.
 
 ---
 
-## Структура репозитория
+## Repository Structure
 
 ```text
 antigravity-fix/
-├── lessgravity-plugin.json      # Манифест Lessgravity Plugin Platform v2
-├── package.json                 # Точки входа ESM / CJS (0 зависимостей)
-├── .github/workflows/test.yml   # CI-прогон тестов на Node 22
+├── lessgravity-plugin.json      # Lessgravity Plugin Platform v2 manifest
+├── package.json                 # ESM / CJS entry points (0 dependencies)
+├── .github/workflows/test.yml   # Node 22 CI test workflow
 ├── server/
-│   ├── index.mjs                # Воркер Lessgravity Engine (lifecycle, actions, routes, provider)
+│   ├── index.mjs                # Lessgravity Engine worker (lifecycle, actions, routes, provider)
 │   └── lib/
-│       ├── vsix-store.mjs       # Marketplace API, pure-Node ZIP/VSIX распаковщик (Zip-Slip guard), кэш
-│       ├── vscode-shim.mjs      # Минимальный headless vscode API shim
-│       ├── loader.mjs           # require() оригинального extension.js и health-проба (/healthz + ConnectRPC)
-│       ├── version-manager.mjs  # Автообновление, мьютекс, уведомления и оффлайн-откат
-│       ├── hub-protocol.mjs     # Трансляция Gemini <-> agy --hub (StreamModelResponse / GetModelResponse)
-│       ├── auth-manager.mjs     # Вход/выход в agy --hub и режимы смены аккаунтов A / B
-│       ├── boundary.mjs         # Безопасный loopback-проброс в agy --hub
-│       ├── wrapper.mjs          # ESM ре-экспорт activate() / deactivate()
-│       └── wrapper.cjs          # CJS ре-экспорт activate() / deactivate()
+│       ├── vsix-store.mjs       # Marketplace API, pure-Node ZIP/VSIX extractor (Zip-Slip guard), cache
+│       ├── vscode-shim.mjs      # Minimal headless vscode API shim
+│       ├── loader.mjs           # require() of original extension.js and health probe (/healthz + ConnectRPC)
+│       ├── version-manager.mjs  # Auto-update, mutex, notifications, and offline rollback
+│       ├── hub-protocol.mjs     # Gemini <-> agy --hub translation (StreamModelResponse / GetModelResponse)
+│       ├── auth-manager.mjs     # Sign-in/sign-out in agy --hub and account modes A / B
+│       ├── boundary.mjs         # Safe loopback boundary proxy to agy --hub
+│       ├── wrapper.mjs          # ESM re-export of activate() / deactivate()
+│       └── wrapper.cjs          # CJS re-export of activate() / deactivate()
 └── tests/
-    └── wrapper.test.mjs         # Unit- и интеграционные тесты (ZIP, откат, SSRF, protocol, auth A/B)
+    └── wrapper.test.mjs         # Unit & integration tests (ZIP, rollback, SSRF, protocol, auth A/B)
 ```
 
 ---
 
-## Разработка и тесты
+## Development & Tests
 
 ```bash
 npm test
 ```
 
-Подробнее о правилах участия: [CONTRIBUTING.md](./CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) · [Security Policy](https://github.com/lesgravity/.github/blob/main/SECURITY.md).
+See our community guidelines: [CONTRIBUTING.md](./CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) · [Security Policy](https://github.com/lesgravity/.github/blob/main/SECURITY.md).
 
 ---
 
-## Лицензия
+## License
 
-Распространяется под лицензией [MIT](./LICENSE).
+Licensed under the [MIT](./LICENSE) License.
