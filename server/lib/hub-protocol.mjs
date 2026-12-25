@@ -560,11 +560,17 @@ export function pipeAgyStreamToGeminiSse(hub, agyRequest, res, timeoutMs = 180_0
     const writeSse = (obj) => {
       if (!headersSent) {
         headersSent = true
+        try {
+          res.socket?.setNoDelay?.(true)
+        } catch {
+          // ignore
+        }
         res.writeHead(200, {
           "Content-Type": "text/event-stream; charset=utf-8",
           "Cache-Control": "no-cache",
           Connection: "keep-alive",
         })
+        res.flushHeaders?.()
       }
       res.write(`data: ${JSON.stringify(obj)}\n\n`)
     }
